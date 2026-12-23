@@ -2527,8 +2527,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   <div id="popover-layer" class="popover-layer"></div>
   <div id="modal-layer" class="modal-layer"></div>
   <div id="toast-layer" class="toast-layer" aria-live="polite" aria-atomic="true"></div>
+
   <script>
-/* === stamps.js === */
+// --- stamps.js ---
 /**
  * Hearthnote — Custom Cozy SVG Stamps, Botanical Art, Avatar Palette & Emoji Set
  * Pure inline SVG artwork — zero external asset dependencies.
@@ -2796,7 +2797,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 })(window);
 
 
-/* === ambient.js === */
+// --- ambient.js ---
 /**
  * Hearthnote — Cozy Ambient Soundscape & Gentle Chimes (Web Audio API)
  * 100% client-side synthesized audio — zero external files required.
@@ -3086,7 +3087,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 })(window);
 
 
-/* === media.js === */
+// --- media.js ---
 /**
  * Hearthnote — Media Helpers (Image Compression, File Reading & Voice Tape Capture)
  */
@@ -3275,7 +3276,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 })(window);
 
 
-/* === crypto.js === */
+// --- crypto.js ---
 /**
  * Hearthnote — Message Encryption Module (Web Crypto API · AES-256-GCM)
  *
@@ -3475,7 +3476,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 })(window);
 
 
-/* === store.js === */
+// --- store.js ---
 /**
  * Hearthnote — Persistent State Store & Real-Time Sync Engine
  *
@@ -3932,7 +3933,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       meta: {
         spaceName: 'Herttyyynote',
         tagline: 'A quiet corner for people you actually write to.',
-        openDirectory: true,
+        openDirectory: false,
         updatedAt: now,
       },
       users,
@@ -5064,7 +5065,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 })(window);
 
 
-/* === app.js === */
+// --- app.js ---
 /**
  * Hearthnote — Main Application Controller
  * Classic script (zero build step, works directly via file:// or node server.js)
@@ -5126,6 +5127,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     mobileChatOpen: false,
     filter: 'all',          // 'all' | 'unread' | 'groups' | 'archived'
     drawerSearch: '',
+    peopleSearch: '',
     threadSearchOpen: false,
     threadSearch: '',
     inspectorOpen: false,
@@ -5684,7 +5686,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
             ${ICON.chat}
             ${unread > 0 ? `<span class="rail-badge">${unread > 99 ? '99+' : unread}</span>` : ''}
           </button>
-          <button type="button" class="rail-btn ${ui.view === 'people' ? 'is-active' : ''}" data-nav="people" title="People & Friend Codes" aria-label="People & Friend Codes">
+          <button type="button" class="rail-btn ${ui.view === 'people' ? 'is-active' : ''}" data-nav="people" title="Find people by username" aria-label="Find people by username">
             ${ICON.users}
           </button>
           ${isAdmin ? `
@@ -5826,7 +5828,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
           }).join('') : `
             <div class="drawer-empty">
               <p>Nothing tucked here yet.</p>
-              <button type="button" class="btn btn-soft btn-sm" data-nav="people">Find someone by code</button>
+              <button type="button" class="btn btn-soft btn-sm" data-nav="people">Find someone by username</button>
             </div>
           `}
         </div>
@@ -5980,7 +5982,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
                 Pick a conversation on the left, open a new circle with friends, or invite someone using a personal code from your Keeper Studio.
               </p>
               <div class="desk-empty-actions">
-                <button type="button" class="btn btn-primary" data-nav="people">People & Friend Codes</button>
+                <button type="button" class="btn btn-primary" data-nav="people">Find people by username</button>
                 ${me.role === 'admin' ? `<button type="button" class="btn btn-soft" data-nav="keys">Mint invite code</button>` : `<button type="button" class="btn btn-soft" data-open-modal="new-group">New circle</button>`}
               </div>
             </div>
@@ -6151,7 +6153,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
           ${!meta.isGroup && meta.peer ? `
             <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:center;margin-top:4px;">
               ${meta.peer.handle ? `<span class="badge badge-accent mono">@${esc(meta.peer.handle)}</span>` : ''}
-              <span class="badge badge-neutral mono">${esc(meta.peer.friendCode)}</span>
+              ${me.role === 'admin' ? `<span class="badge badge-neutral mono">${esc(meta.peer.friendCode)}</span>` : ''}
             </div>
           ` : ''}
         </div>
@@ -6225,48 +6227,86 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   // ---------- Render: People Directory View ----------
   function renderPeopleView(me) {
     const st = Store.getState();
-    const canBrowseAll = st.meta.openDirectory !== false || me.role === 'admin';
+    const isKeeper = me.role === 'admin';
     const others = st.users.filter((u) => u.id !== me.id);
+    const queryRaw = (ui.peopleSearch || '').trim();
+    const queryHandle = Store.normalizeHandle(queryRaw);
+    const queryLower = queryRaw.replace(/^@+/, '').trim().toLowerCase();
+
+    // Non-keepers NEVER browse the directory — they only see an exact username match after searching
+    const matchedUser = !isKeeper && queryRaw
+      ? others.find((u) => {
+          const uh = u.handle ? Store.normalizeHandle(u.handle) : '';
+          if (uh) return queryHandle && uh === queryHandle;
+          return queryLower && String(u.name || '').trim().toLowerCase() === queryLower;
+        })
+      : null;
+
+    const myDisplayTag = me.handle ? `@${me.handle}` : '';
 
     return `
       <main class="wide-page">
         <div class="wide-inner">
           <div class="page-head">
             <div>
-              <div class="page-kicker">Your quiet circle</div>
-              <h1 class="page-title">People & Friend Codes</h1>
-              <p class="page-sub">Connect without sharing phone numbers. Hand someone your personal Friend Code or start a shared circle.</p>
+              <div class="page-kicker">${isKeeper ? 'Keeper directory' : 'Private circle'}</div>
+              <h1 class="page-title">${isKeeper ? 'Approved circle directory' : 'Find someone by username'}</h1>
+              <p class="page-sub">
+                ${isKeeper
+                  ? 'Only you (the Keeper) can view the full member directory, IDs, and Friend Codes. Regular members can only find people by searching an exact username.'
+                  : 'For everyone’s privacy, the member directory is hidden. Enter a friend’s exact username to start a conversation.'}
+              </p>
             </div>
             <button type="button" class="btn btn-primary" data-open-modal="new-group">${ICON.plus} Start a circle</button>
           </div>
 
           <div class="panel-card friend-code-banner">
             <div>
-              <div class="section-kicker" style="margin:0 0 4px;">Your personal Friend Code</div>
-              <div style="font-size:13.5px;color:var(--ink-soft);">Share this short code with approved members so they can write directly to you.</div>
+              <div class="section-kicker" style="margin:0 0 4px;">${isKeeper ? 'Your Keeper Friend Code' : 'Your username'}</div>
+              <div style="font-size:13.5px;color:var(--ink-soft);">
+                ${isKeeper
+                  ? 'Share this code or your username with approved members so they can write directly to you.'
+                  : 'Share your exact username with friends so they can find you here — your ID stays hidden from others.'}
+              </div>
             </div>
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-              <div class="friend-code-box">
-                <span>${esc(me.friendCode)}</span>
-              </div>
-              <button type="button" class="btn btn-soft btn-sm" data-copy-str="${esc(me.friendCode)}">${ICON.copy} Copy</button>
+              ${isKeeper ? `
+                <div class="friend-code-box"><span>${esc(me.friendCode)}</span></div>
+                <button type="button" class="btn btn-soft btn-sm" data-copy-str="${esc(me.friendCode)}">${ICON.copy} Copy</button>
+              ` : myDisplayTag ? `
+                <div class="friend-code-box"><span>${esc(myDisplayTag)}</span></div>
+                <button type="button" class="btn btn-soft btn-sm" data-copy-str="${esc(myDisplayTag)}">${ICON.copy} Copy</button>
+              ` : `
+                <button type="button" class="btn btn-soft btn-sm" data-open-modal="edit-profile">${ICON.edit} Set username</button>
+              `}
             </div>
           </div>
 
           <div class="panel-card">
-            <div class="section-kicker" style="margin:0 0 10px;">Write to a friend by Login ID or Friend Code</div>
+            <div class="section-kicker" style="margin:0 0 10px;">
+              ${isKeeper ? 'Open a letter by username or Friend Code' : 'Search by exact username'}
+            </div>
             <form id="friend-code-form" class="add-by-code-row">
-              <input id="friend-code-input" class="input" type="text" placeholder="@id or HN-XXXX" autocomplete="off" />
-              <button type="submit" class="btn btn-primary btn-sm">Open letter</button>
-              <span style="font-size:12.5px;color:var(--ink-muted);">Enter a friend's personal Login ID or Friend Code.</span>
+              <input id="friend-code-input" class="input" type="text" placeholder="${isKeeper ? '@username or HN-XXXX' : '@username'}" value="${esc(ui.peopleSearch || '')}" autocomplete="off" />
+              <button type="submit" class="btn btn-primary btn-sm">${isKeeper ? 'Open letter' : 'Search'}</button>
+              ${!isKeeper && queryRaw ? `<button type="button" class="btn btn-soft btn-sm" id="clear-people-search">Clear</button>` : ''}
+              <span style="font-size:12.5px;color:var(--ink-muted);">
+                ${isKeeper
+                  ? 'Keeper search supports usernames and Friend Codes.'
+                  : 'Only exact username matches are shown — no browsing list.'}
+              </span>
             </form>
           </div>
 
           <div>
             <div class="section-kicker" style="margin-bottom:12px;">
-              ${canBrowseAll ? `Approved circle directory (${others.length})` : 'Directory is private — use Friend Codes above'}
+              ${isKeeper
+                ? `Approved circle directory (${others.length}) — Keeper only`
+                : queryRaw
+                  ? (matchedUser ? 'Exact match found' : 'No match found')
+                  : 'Directory is private — Keeper only'}
             </div>
-            ${canBrowseAll ? `
+            ${isKeeper ? `
               <div class="people-grid">
                 ${others.map((u) => {
                   const online = isOnline(u.id);
@@ -6292,9 +6332,34 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
                   `;
                 }).join('')}
               </div>
+            ` : matchedUser ? `
+              <div class="people-grid">
+                <article class="person-card">
+                  <div class="person-card-top">
+                    ${Stamps.renderAvatar(matchedUser, 'lg')}
+                    <div style="min-width:0;">
+                      <div class="person-card-name">${esc(matchedUser.name)}</div>
+                      <div style="display:flex;align-items:center;gap:6px;margin-top:3px;">
+                        ${isOnline(matchedUser.id) ? `<span class="badge badge-sage">Here now</span>` : `<span class="badge badge-neutral">${formatLastSeen(matchedUser.lastSeen)}</span>`}
+                        ${matchedUser.role === 'admin' ? `<span class="badge badge-amber">Keeper</span>` : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <div class="person-card-mood">“${esc(matchedUser.mood || 'Quietly stopping by')}”</div>
+                  ${matchedUser.bio ? `<div class="person-card-bio">${esc(matchedUser.bio)}</div>` : `<div class="person-card-bio"></div>`}
+                  <div class="person-card-foot">
+                    <span class="mono" style="font-size:11.5px;color:var(--ink-muted);">${matchedUser.handle ? `@${esc(matchedUser.handle)}` : ''}</span>
+                    <button type="button" class="btn btn-soft btn-sm" data-dm-user="${matchedUser.id}">Write a note</button>
+                  </div>
+                </article>
+              </div>
+            ` : queryRaw ? `
+              <div class="panel-card" style="color:var(--ink-soft);font-size:14px;">
+                No member found for <strong>${esc(queryRaw)}</strong>. Ask your friend for their exact username and try again.
+              </div>
             ` : `
               <div class="panel-card" style="color:var(--ink-soft);font-size:14px;">
-                The Keeper set this space to <strong>Code-to-Connect Only</strong>. Enter a member's Friend Code above to open a private conversation.
+                Only the <strong>Keeper</strong> can view the approved circle directory and member IDs. Type someone’s exact username above to find them and start a private note.
               </div>
             `}
           </div>
@@ -6456,10 +6521,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
               </div>
               <div class="toggle-row">
                 <div>
-                  <div style="font-size:13.5px;font-weight:500;">Open Circle Directory</div>
-                  <div style="font-size:12px;color:var(--ink-muted);">When off, members must enter a Friend Code to message someone.</div>
+                  <div style="font-size:13.5px;font-weight:500;">Private Circle Directory</div>
+                  <div style="font-size:12px;color:var(--ink-muted);">Locked to Keeper only. Members can only find each other by searching an exact username.</div>
                 </div>
-                <button type="button" class="switch ${st.meta.openDirectory !== false ? 'is-on' : ''}" id="toggle-open-dir" role="switch" aria-checked="${st.meta.openDirectory !== false}"></button>
+                <span class="badge badge-sage">Keeper only</span>
               </div>
               <div class="toggle-row">
                 <div>
@@ -6675,11 +6740,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
           ${Stamps.renderAvatar(me, 'md')}
           <div style="min-width:0;">
             <div class="serif" style="font-size:16px;font-weight:500;">${esc(me.name)}</div>
-            <div class="mono" style="font-size:11px;color:var(--ink-muted);">${esc(me.friendCode)} ${me.role === 'admin' ? '· Keeper' : ''}</div>
+            <div class="mono" style="font-size:11px;color:var(--ink-muted);">${me.role === 'admin' ? `${esc(me.friendCode)} · Keeper` : (me.handle ? `@${esc(me.handle)}` : 'Member')}</div>
           </div>
         </div>
         <div style="display:flex;flex-direction:column;gap:5px;">
-          <button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-copy-str="${esc(me.friendCode)}">${ICON.copy} Copy my Friend Code</button>
+          ${me.role === 'admin'
+            ? `<button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-copy-str="${esc(me.friendCode)}">${ICON.copy} Copy my Friend Code</button>`
+            : (me.handle ? `<button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-copy-str="@${esc(me.handle)}">${ICON.copy} Copy my username</button>` : '')}
           <button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-open-modal="edit-profile">${ICON.edit} Edit name, mood & stamp</button>
           ${me.role === 'admin' ? `<button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-nav="keys">${ICON.key} Open Keeper Studio</button>` : ''}
           <button type="button" class="btn btn-danger btn-sm" style="justify-content:flex-start;margin-top:4px;" id="sign-out-btn">${ICON.logout} Step out (sign out)</button>
@@ -6772,6 +6839,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       ui.session = null;
       ui.popover = null;
       ui.activeConvId = null;
+      ui.peopleSearch = '';
       ui.loginMode = 'user';
       ui.loginCodeInput = '';
       ui.userIdInput = '';
@@ -6866,7 +6934,16 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     }
 
     if (type === 'new-group' && me) {
-      const others = st.users.filter((u) => u.id !== me.id);
+      const isKeeper = me.role === 'admin';
+      const dmPeerIds = new Set(
+        st.conversations
+          .filter((c) => c.type === 'dm' && c.memberIds.includes(me.id))
+          .map((c) => c.memberIds.find((id) => id !== me.id))
+          .filter(Boolean)
+      );
+      const others = isKeeper
+        ? st.users.filter((u) => u.id !== me.id)
+        : st.users.filter((u) => u.id !== me.id && dmPeerIds.has(u.id));
       layer.innerHTML = `
         <div class="modal-backdrop" id="modal-backdrop">
           <form class="modal-card" id="new-group-form">
@@ -6886,14 +6963,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
               <div class="field">
                 <span class="field-label">Invite members</span>
                 <div class="member-check-list">
-                  ${others.map((u) => `
+                  ${others.length ? others.map((u) => `
                     <label class="member-check-item">
                       <input type="checkbox" name="grp-member" value="${u.id}" />
                       ${Stamps.renderAvatar(u, 'xs')}
                       <span style="flex:1;font-size:13.5px;">${esc(u.name)}</span>
-                      <span class="mono" style="font-size:11px;color:var(--ink-muted);">${esc(u.friendCode)}</span>
+                      <span class="mono" style="font-size:11px;color:var(--ink-muted);">${isKeeper ? esc(u.friendCode) : (u.handle ? `@${esc(u.handle)}` : '')}</span>
                     </label>
-                  `).join('')}
+                  `).join('') : `<div style="font-size:12.5px;color:var(--ink-muted);padding:8px 2px;">Find a friend by exact username in People first to add them to a circle.</div>`}
                 </div>
               </div>
             </div>
@@ -7103,7 +7180,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
             const m = convMeta(c, me.id);
             return { label: m.title, sub: m.isGroup ? 'Circle' : 'Direct letters', avatar: m.avatarEntity, run: () => { ui.view = 'chats'; ui.activeConvId = c.id; ui.mobileChatOpen = true; closeModal(); render(); } };
           }),
-          { label: 'People & Friend Codes', sub: 'Directory', icon: ICON.users, run: () => { ui.view = 'people'; closeModal(); render(); } },
+          { label: me.role === 'admin' ? 'Approved circle directory' : 'Find people by username', sub: me.role === 'admin' ? 'Keeper directory' : 'Private search', icon: ICON.users, run: () => { ui.view = 'people'; closeModal(); render(); } },
           ...(me.role === 'admin' ? [{ label: 'Keeper Studio — Mint Invite Keys', sub: 'Admin console', icon: ICON.key, run: () => { ui.view = 'keys'; closeModal(); render(); } }] : []),
           { label: 'Toggle Open-Letter Reading Mode', sub: 'View', icon: ICON.bookOpen, run: () => { updatePrefs({ letterMode: !ui.prefs.letterMode }); closeModal(); } },
           { label: 'Switch Theme (Linen / Tea Room / Dusk)', sub: 'Atmosphere', icon: ICON.palette, run: () => {
@@ -7872,20 +7949,37 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       });
     }
 
-    // People directory events (match Friend Code OR @handle)
+    // People search events (Keeper: username or Friend Code; Members: exact username only)
+    document.getElementById('clear-people-search')?.addEventListener('click', () => {
+      ui.peopleSearch = '';
+      render();
+    });
     document.getElementById('friend-code-form')?.addEventListener('submit', (e) => {
       e.preventDefault();
       const rawInput = (document.getElementById('friend-code-input')?.value || '').trim();
+      const isKeeper = me.role === 'admin';
+      if (!rawInput) {
+        ui.peopleSearch = '';
+        render();
+        return;
+      }
+      if (!isKeeper) {
+        ui.peopleSearch = rawInput;
+        render();
+        return;
+      }
       const asCode = Store.normalizeCode(rawInput);
       const asHandle = Store.normalizeHandle(rawInput);
+      const asLower = rawInput.replace(/^@+/, '').trim().toLowerCase();
       const found = Store.getState().users.find(
         (u) => u.id !== me.id && (
           Store.normalizeCode(u.friendCode) === asCode ||
-          (asHandle && u.handle && Store.normalizeHandle(u.handle) === asHandle)
+          (asHandle && u.handle && Store.normalizeHandle(u.handle) === asHandle) ||
+          (!u.handle && asLower && String(u.name || '').trim().toLowerCase() === asLower)
         )
       );
       if (!found) {
-        showToast('No friend found with that Login ID or Friend Code');
+        showToast('No member found with that username or Friend Code');
         return;
       }
       const conv = Store.ensureDirectConversation(me.id, found.id);
@@ -7952,11 +8046,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     document.getElementById('meta-tagline')?.addEventListener('change', (e) => {
       Store.updateSpaceMeta({ tagline: e.target.value.trim() });
       showToast('Welcome line updated');
-    });
-    document.getElementById('toggle-open-dir')?.addEventListener('click', () => {
-      const cur = Store.getState().meta.openDirectory !== false;
-      Store.updateSpaceMeta({ openDirectory: !cur });
-      showToast(!cur ? 'Directory opened' : 'Switched to Friend-Code-Only mode');
     });
     document.getElementById('export-backup-btn')?.addEventListener('click', () => {
       const blob = new Blob([Store.exportWorkspace()], { type: 'application/json' });
