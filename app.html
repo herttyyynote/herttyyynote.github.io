@@ -3278,28 +3278,40 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 
 // --- crypto.js ---
 /**
- * Hearthnote — Message Encryption Module (Web Crypto API · AES-256-GCM)
+ * Herttyyynote — Message Encryption Module (Web Crypto API · AES-256-GCM)
  *
- * - Every outgoing text message is encrypted into { v: 1, alg: 'AES-GCM-256', iv, ct }
- *   with a fresh random 12-byte IV before saving to localStorage or syncing to the server.
- * - Supports optional per-room custom Passphrase (true zero-knowledge E2EE: derived via
- *   PBKDF2 150,000 iterations strictly on your device — the passphrase never leaves the browser).
+ * - Every outgoing text message is encrypted with AES-256-GCM and a fresh random
+ *   12-byte IV before saving to localStorage or syncing to the server.
+ * - Default room messages use v: 2 (fast SHA-256 room key -> instant <1 ms unlock)
+ *   while remaining fully backward-compatible with older v: 1 PBKDF2 messages.
+ * - Optional per-room custom Passphrase uses true zero-knowledge E2EE (PBKDF2
+ *   150,000 iterations strictly on your device — passphrase never leaves browser).
+ * - In-flight promise deduplication ensures each room's key is derived ONCE
+ *   instead of once per message, dramatically speeding up unlock on mobile/laptop.
  */
 (function (global) {
   'use strict';
 
   const PASS_KEY_PREFIX = 'hearthnote_e2ee_pass_';
-  const keyCache = new Map();       // cacheKey -> CryptoKey
-  const plainCache = new Map();     // msgId -> decrypted string
-  const fpCache = new Map();        // cacheKey -> short fingerprint string
+  const keyCache = new Map();         // cacheKey -> CryptoKey
+  const keyPromiseCache = new Map();  // cacheKey -> Promise<CryptoKey | null>
+  const plainCache = new Map();       // msgCacheKey -> decrypted string
+  const failCache = new Set();        // msgCacheKey (prevents repeated slow retries)
+  const fpCache = new Map();          // cacheKey -> short fingerprint string
+
+  const encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+  const decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder() : null;
 
   function hasSubtle() {
-    return Boolean(window.crypto && window.crypto.subtle && typeof TextEncoder !== 'undefined');
+    return Boolean(window.crypto && window.crypto.subtle && encoder && decoder);
   }
 
   function bytesToBase64(bytes) {
     let bin = '';
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
     return btoa(bin);
   }
 
@@ -3318,70 +3330,137 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     }
   }
 
-  function setRoomPassphrase(convId, pass) {
-    const clean = String(pass || '');
-    if (!clean) localStorage.removeItem(PASS_KEY_PREFIX + convId);
-    else localStorage.setItem(PASS_KEY_PREFIX + convId, clean);
-    // Clear caches for this room so messages re-decrypt with the new key
-    for (const k of Array.from(keyCache.keys())) {
-      if (k.startsWith(convId + '::')) keyCache.delete(k);
-    }
-    for (const k of Array.from(fpCache.keys())) {
-      if (k.startsWith(convId + '::')) fpCache.delete(k);
-    }
-    plainCache.clear();
-  }
-
   function hasRoomPassphrase(convId) {
     return Boolean(getRoomPassphrase(convId));
   }
 
-  async function deriveRoomKey(convId, roomSalt = '') {
-    if (!hasSubtle()) return null;
-    const pass = getRoomPassphrase(convId);
+  function msgCacheKey(msg) {
+    const convId = msg.conversationId || '';
+    const flag = hasRoomPassphrase(convId) ? '1' : '0';
+    return `${convId}::${msg.id}:${msg.updatedAt || msg.createdAt || 0}:${flag}`;
+  }
+
+  function clearRoomCaches(convId) {
+    const prefix = convId + '::';
+    for (const k of Array.from(keyCache.keys())) {
+      if (k.startsWith(prefix)) keyCache.delete(k);
+    }
+    for (const k of Array.from(keyPromiseCache.keys())) {
+      if (k.startsWith(prefix)) keyPromiseCache.delete(k);
+    }
+    for (const k of Array.from(fpCache.keys())) {
+      if (k.startsWith(prefix)) fpCache.delete(k);
+    }
+    for (const k of Array.from(plainCache.keys())) {
+      if (k.startsWith(prefix)) plainCache.delete(k);
+    }
+    for (const k of Array.from(failCache)) {
+      if (k.startsWith(prefix)) failCache.delete(k);
+    }
+  }
+
+  function setRoomPassphrase(convId, pass) {
+    const clean = String(pass || '');
+    if (!clean) localStorage.removeItem(PASS_KEY_PREFIX + convId);
+    else localStorage.setItem(PASS_KEY_PREFIX + convId, clean);
+    clearRoomCaches(convId);
+  }
+
+  // Instant key derivation (<0.1 ms) for default room encryption (v: 2, non-passphrase)
+  function deriveFastRoomKey(convId, roomSalt = '') {
+    if (!hasSubtle()) return Promise.resolve(null);
+    const cacheKey = `${convId}::v2:${roomSalt}`;
+    if (keyCache.has(cacheKey)) return Promise.resolve(keyCache.get(cacheKey));
+    if (keyPromiseCache.has(cacheKey)) return keyPromiseCache.get(cacheKey);
+
+    const p = (async () => {
+      const material = `hearthnote-room-v2::${convId}::${roomSalt || 'default-circle'}`;
+      const rawHash = await window.crypto.subtle.digest('SHA-256', encoder.encode(material));
+      const aesKey = await window.crypto.subtle.importKey(
+        'raw',
+        rawHash,
+        { name: 'AES-GCM', length: 256 },
+        true,
+        ['encrypt', 'decrypt']
+      );
+      keyCache.set(cacheKey, aesKey);
+      return aesKey;
+    })();
+
+    keyPromiseCache.set(cacheKey, p);
+    p.finally(() => {
+      if (keyPromiseCache.get(cacheKey) === p) keyPromiseCache.delete(cacheKey);
+    });
+    return p;
+  }
+
+  // Strong PBKDF2 derivation (deduplicated per room — runs strictly ONCE even with 100 messages!)
+  // Used for custom-passphrase E2EE rooms (150,000 rounds) and legacy v: 1 room messages (12,000 rounds).
+  function deriveRoomKey(convId, roomSalt = '', forcePassphrase = true) {
+    if (!hasSubtle()) return Promise.resolve(null);
+    const pass = forcePassphrase ? getRoomPassphrase(convId) : '';
     const cacheKey = `${convId}::${pass ? 'p:' + pass : 'd:' + roomSalt}`;
-    if (keyCache.has(cacheKey)) return keyCache.get(cacheKey);
+    if (keyCache.has(cacheKey)) return Promise.resolve(keyCache.get(cacheKey));
+    if (keyPromiseCache.has(cacheKey)) return keyPromiseCache.get(cacheKey);
 
-    const enc = new TextEncoder();
-    const material = pass
-      ? pass
-      : `hearthnote-room-v1::${convId}::${roomSalt || 'default-circle'}`;
-    const saltStr = pass
-      ? `hn-e2ee-salt-v1::${convId}`
-      : `hn-room-salt-v1::${convId}`;
+    const p = (async () => {
+      const material = pass
+        ? pass
+        : `hearthnote-room-v1::${convId}::${roomSalt || 'default-circle'}`;
+      const saltStr = pass
+        ? `hn-e2ee-salt-v1::${convId}`
+        : `hn-room-salt-v1::${convId}`;
 
-    const baseKey = await window.crypto.subtle.importKey(
-      'raw',
-      enc.encode(material),
-      { name: 'PBKDF2' },
-      false,
-      ['deriveKey']
-    );
+      const baseKey = await window.crypto.subtle.importKey(
+        'raw',
+        encoder.encode(material),
+        { name: 'PBKDF2' },
+        false,
+        ['deriveKey']
+      );
 
-    const aesKey = await window.crypto.subtle.deriveKey(
-      {
-        name: 'PBKDF2',
-        salt: enc.encode(saltStr),
-        iterations: pass ? 150000 : 12000,
-        hash: 'SHA-256',
-      },
-      baseKey,
-      { name: 'AES-GCM', length: 256 },
-      true,
-      ['encrypt', 'decrypt']
-    );
+      const aesKey = await window.crypto.subtle.deriveKey(
+        {
+          name: 'PBKDF2',
+          salt: encoder.encode(saltStr),
+          iterations: pass ? 150000 : 12000,
+          hash: 'SHA-256',
+        },
+        baseKey,
+        { name: 'AES-GCM', length: 256 },
+        true,
+        ['encrypt', 'decrypt']
+      );
 
-    keyCache.set(cacheKey, aesKey);
-    return aesKey;
+      keyCache.set(cacheKey, aesKey);
+      return aesKey;
+    })();
+
+    keyPromiseCache.set(cacheKey, p);
+    p.finally(() => {
+      if (keyPromiseCache.get(cacheKey) === p) keyPromiseCache.delete(cacheKey);
+    });
+    return p;
+  }
+
+  function prewarmRoom(convId, roomSalt = '') {
+    if (!hasSubtle() || !convId) return;
+    if (hasRoomPassphrase(convId)) {
+      deriveRoomKey(convId, roomSalt, true).catch(() => {});
+    } else {
+      deriveFastRoomKey(convId, roomSalt).catch(() => {});
+    }
   }
 
   async function getSafetyFingerprint(convId, roomSalt = '') {
     const pass = getRoomPassphrase(convId);
-    const cacheKey = `${convId}::${pass ? 'p:' + pass : 'd:' + roomSalt}`;
+    const cacheKey = `${convId}::${pass ? 'p:' + pass : 'v2:' + roomSalt}`;
     if (fpCache.has(cacheKey)) return fpCache.get(cacheKey);
     if (!hasSubtle()) return 'LOCAL · KEY';
     try {
-      const key = await deriveRoomKey(convId, roomSalt);
+      const key = pass
+        ? await deriveRoomKey(convId, roomSalt, true)
+        : await deriveFastRoomKey(convId, roomSalt);
       const raw = await window.crypto.subtle.exportKey('raw', key);
       const digest = await window.crypto.subtle.digest('SHA-256', raw);
       const hex = Array.from(new Uint8Array(digest))
@@ -3401,10 +3480,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     if (!text) return { enc: null, plain: '' };
     if (!hasSubtle()) return { enc: null, plain: text };
     try {
-      const key = await deriveRoomKey(convId, roomSalt);
+      const useE2EE = hasRoomPassphrase(convId);
+      const key = useE2EE
+        ? await deriveRoomKey(convId, roomSalt, true)
+        : await deriveFastRoomKey(convId, roomSalt);
       const iv = new Uint8Array(12);
       window.crypto.getRandomValues(iv);
-      const encoded = new TextEncoder().encode(text);
+      const encoded = encoder.encode(text);
       const cipherBuf = await window.crypto.subtle.encrypt(
         { name: 'AES-GCM', iv },
         key,
@@ -3412,9 +3494,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       );
       return {
         enc: {
-          v: 1,
+          v: useE2EE ? 1 : 2,
           alg: 'AES-GCM-256',
-          mode: hasRoomPassphrase(convId) ? 'e2ee' : 'room',
+          mode: useE2EE ? 'e2ee' : 'room',
           iv: bytesToBase64(iv),
           ct: bytesToBase64(new Uint8Array(cipherBuf)),
         },
@@ -3428,11 +3510,19 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   async function decryptMessageObject(msg, conv) {
     if (!msg) return '';
     if (!msg.enc || !msg.enc.ct || !msg.enc.iv) return String(msg.text || '');
-    const cacheId = `${msg.id}:${msg.updatedAt || msg.createdAt || 0}:${hasRoomPassphrase(msg.conversationId) ? '1' : '0'}`;
+    const cacheId = msgCacheKey(msg);
     if (plainCache.has(cacheId)) return plainCache.get(cacheId);
+    if (failCache.has(cacheId)) return '🔒 Encrypted note (enter matching room passphrase in Details to unlock)';
     if (!hasSubtle()) return '[Encrypted message — requires a modern browser]';
     try {
-      const key = await deriveRoomKey(msg.conversationId, conv?.encSalt || '');
+      const roomSalt = conv?.encSalt || '';
+      const usePass = hasRoomPassphrase(msg.conversationId);
+      const isV2Room = msg.enc.v === 2 && msg.enc.mode !== 'e2ee';
+      const key = usePass
+        ? await deriveRoomKey(msg.conversationId, roomSalt, true)
+        : isV2Room
+          ? await deriveFastRoomKey(msg.conversationId, roomSalt)
+          : await deriveRoomKey(msg.conversationId, roomSalt, false);
       const iv = base64ToBytes(msg.enc.iv);
       const ct = base64ToBytes(msg.enc.ct);
       const plainBuf = await window.crypto.subtle.decrypt(
@@ -3440,25 +3530,36 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
         key,
         ct
       );
-      const text = new TextDecoder().decode(plainBuf);
+      const text = decoder.decode(plainBuf);
       plainCache.set(cacheId, text);
+      failCache.delete(cacheId);
       return text;
     } catch {
-      return '🔒 Encrypted note (enter matching room passphrase in Details to unlock)';
+      const fallbackMsg = '🔒 Encrypted note (enter matching room passphrase in Details to unlock)';
+      failCache.add(cacheId);
+      plainCache.set(cacheId, fallbackMsg);
+      return fallbackMsg;
     }
+  }
+
+  function isPlainCached(msg) {
+    if (!msg || !msg.enc || !msg.enc.ct) return true;
+    const cacheId = msgCacheKey(msg);
+    return plainCache.has(cacheId) || failCache.has(cacheId);
   }
 
   function getCachedPlaintext(msg) {
     if (!msg) return '';
     if (!msg.enc || !msg.enc.ct) return String(msg.text || '');
-    const cacheId = `${msg.id}:${msg.updatedAt || msg.createdAt || 0}:${hasRoomPassphrase(msg.conversationId) ? '1' : '0'}`;
+    const cacheId = msgCacheKey(msg);
     if (plainCache.has(cacheId)) return plainCache.get(cacheId);
     return msg.text ? String(msg.text) : 'Unlocking encrypted note…';
   }
 
   function primePlainCache(msg, plainText) {
     if (!msg || !msg.id) return;
-    const cacheId = `${msg.id}:${msg.updatedAt || msg.createdAt || 0}:${hasRoomPassphrase(msg.conversationId) ? '1' : '0'}`;
+    const cacheId = msgCacheKey(msg);
+    failCache.delete(cacheId);
     plainCache.set(cacheId, String(plainText || ''));
   }
 
@@ -3467,9 +3568,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     getRoomPassphrase,
     setRoomPassphrase,
     hasRoomPassphrase,
+    prewarmRoom,
     getSafetyFingerprint,
     encryptText,
     decryptMessageObject,
+    isPlainCached,
     getCachedPlaintext,
     primePlainCache,
   };
@@ -3542,28 +3645,62 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   }
 
   let decryptScheduled = false;
-  function decryptPendingMessages() {
-    if (!state || !global.HearthCrypto || decryptScheduled) return;
+  let queuedPriorityConvId = null;
+
+  function decryptPendingMessages(priorityConvId = null) {
+    if (!state || !global.HearthCrypto) return;
+    if (priorityConvId) {
+      queuedPriorityConvId = priorityConvId;
+      const pConv = state.conversations.find((c) => c.id === priorityConvId);
+      if (pConv && global.HearthCrypto.prewarmRoom) {
+        global.HearthCrypto.prewarmRoom(pConv.id, pConv.encSalt || '');
+      }
+    }
+    if (decryptScheduled) return;
+
     const pending = (state.messages || []).filter((m) => {
       if (!m || !m.enc || !m.enc.ct) return false;
+      if (typeof global.HearthCrypto.isPlainCached === 'function') {
+        return !global.HearthCrypto.isPlainCached(m);
+      }
       const cur = global.HearthCrypto.getCachedPlaintext(m);
       return cur === 'Unlocking encrypted note…' || cur === '';
     });
-    if (!pending.length) return;
+    if (!pending.length) {
+      queuedPriorityConvId = null;
+      return;
+    }
+
     decryptScheduled = true;
-    Promise.all(
-      pending.map((m) => {
-        const conv = state.conversations.find((c) => c.id === m.conversationId);
-        return global.HearthCrypto.decryptMessageObject(m, conv);
-      })
-    )
-      .then(() => {
+    const convById = new Map((state.conversations || []).map((c) => [c.id, c]));
+    const activeId = queuedPriorityConvId;
+    queuedPriorityConvId = null;
+
+    const priorityMsgs = activeId ? pending.filter((m) => m.conversationId === activeId) : [];
+    const restMsgs = activeId ? pending.filter((m) => m.conversationId !== activeId) : pending;
+
+    const decryptBatch = (list) =>
+      Promise.all(list.map((m) => global.HearthCrypto.decryptMessageObject(m, convById.get(m.conversationId))));
+
+    (async () => {
+      try {
+        if (priorityMsgs.length) {
+          await decryptBatch(priorityMsgs);
+          notify(); // Paint the opened thread immediately without waiting for other chats!
+        }
+        if (restMsgs.length) {
+          await decryptBatch(restMsgs);
+          notify();
+        }
+      } finally {
         decryptScheduled = false;
-        notify();
-      })
-      .catch(() => {
-        decryptScheduled = false;
-      });
+        if (queuedPriorityConvId) {
+          const next = queuedPriorityConvId;
+          queuedPriorityConvId = null;
+          decryptPendingMessages(next);
+        }
+      }
+    })();
   }
 
   function getMessagePlaintext(msg) {
@@ -4215,9 +4352,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     return state;
   }
 
-  // Kick off initial decryption after init() finishes
+  // Kick off initial decryption immediately after init() finishes
   function scheduleInitialDecrypt() {
-    setTimeout(() => decryptPendingMessages(), 10);
+    if (typeof Promise !== 'undefined') Promise.resolve().then(() => decryptPendingMessages());
+    else setTimeout(() => decryptPendingMessages(), 0);
   }
 
   // ---- High-level Domain Actions ----
@@ -7537,6 +7675,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
         const wasOpen = ui.mobileChatOpen;
         const isMobile = window.innerWidth <= 820;
         ui.activeConvId = btn.dataset.openConv;
+        if (Store.decryptPendingMessages) Store.decryptPendingMessages(ui.activeConvId);
         ui.replyToId = null;
         ui.editingMsgId = null;
         ui.threadSearch = '';
@@ -7618,7 +7757,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
           if (!val.trim() || !window.HearthCrypto) return;
           window.HearthCrypto.setRoomPassphrase(conv.id, val.trim());
           delete ui.roomFpMap[conv.id];
-          Store.decryptPendingMessages();
+          Store.decryptPendingMessages(conv.id);
           showToast('Custom E2EE passphrase saved on this device');
           render();
         });
@@ -7626,7 +7765,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
           if (!window.HearthCrypto) return;
           window.HearthCrypto.setRoomPassphrase(conv.id, '');
           delete ui.roomFpMap[conv.id];
-          Store.decryptPendingMessages();
+          Store.decryptPendingMessages(conv.id);
           showToast('Removed custom room passphrase');
           render();
         });
