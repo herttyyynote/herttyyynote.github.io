@@ -3337,7 +3337,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   function msgCacheKey(msg) {
     const convId = msg.conversationId || '';
     const flag = hasRoomPassphrase(convId) ? '1' : '0';
-    return `${convId}::${msg.id}:${msg.updatedAt || msg.createdAt || 0}:${flag}`;
+    // Key by ciphertext (iv + ct length), NOT updatedAt, so read receipts & reactions NEVER invalidate cache!
+    const encSig = msg.enc && msg.enc.iv
+      ? `${String(msg.enc.iv)}:${String(msg.enc.ct || '').length}`
+      : 'plain';
+    return `${convId}::${msg.id}:${encSig}:${flag}`;
   }
 
   function clearRoomCaches(convId) {
@@ -3553,7 +3557,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     if (!msg.enc || !msg.enc.ct) return String(msg.text || '');
     const cacheId = msgCacheKey(msg);
     if (plainCache.has(cacheId)) return plainCache.get(cacheId);
-    return msg.text ? String(msg.text) : 'Unlocking encrypted note…';
+    return msg.text ? String(msg.text) : '';
   }
 
   function primePlainCache(msg, plainText) {
@@ -3663,8 +3667,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       if (typeof global.HearthCrypto.isPlainCached === 'function') {
         return !global.HearthCrypto.isPlainCached(m);
       }
-      const cur = global.HearthCrypto.getCachedPlaintext(m);
-      return cur === 'Unlocking encrypted note…' || cur === '';
+      return global.HearthCrypto.getCachedPlaintext(m) === '';
     });
     if (!pending.length) {
       queuedPriorityConvId = null;
@@ -5109,6 +5112,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       broadcastLocalUpdate();
       scheduleRelaySync(false);
       notify();
+      decryptPendingMessages(conversationId);
     }
   }
 
