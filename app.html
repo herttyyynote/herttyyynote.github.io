@@ -3697,6 +3697,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   const KEEPER_AUTH_KEY = 'hearthnote_v1_keeper_auth';
   const USER_AUTH_KEY = 'hearthnote_v1_user_auth';
   const CHANNEL_NAME = 'hearthnote_live_channel';
+  const DEFAULT_API_BASE = 'https://herttyyynote.jaatarvind999.workers.dev';
+
+  function apiUrl(path) {
+    try {
+      if (window.location.hostname === 'herttyyynote.jaatarvind999.workers.dev') return path;
+    } catch {}
+    return DEFAULT_API_BASE + path;
+  }
 
   const clientId = 'tab_' + Math.random().toString(36).slice(2, 10);
   let channel = null;
@@ -4312,7 +4320,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     if (syncMode !== 'relay') return;
     clearTimeout(syncTimer);
     syncTimer = setTimeout(() => {
-      fetch('/api/sync', {
+      fetch(apiUrl('/api/sync'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ clientId, replace, state }),
@@ -4346,7 +4354,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       } catch {}
     }
     if (syncMode === 'relay') {
-      fetch('/api/signal', {
+      fetch(apiUrl('/api/signal'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(msg),
@@ -4382,21 +4390,21 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     // Optional live server detection (only when served over http/https)
     if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
       try {
-        const res = await fetch('/api/health', { cache: 'no-store' });
+        const res = await fetch(apiUrl('/api/health'), { cache: 'no-store' });
         if (res.ok) {
           const info = await res.json();
           if (info && info.ok && info.mode === 'relay') {
             syncMode = 'relay';
             keeperConfiguredOnServer = Boolean(info.keeperConfigured);
             if (info.hasState) {
-              const stRes = await fetch('/api/state', { cache: 'no-store' });
+              const stRes = await fetch(apiUrl('/api/state'), { cache: 'no-store' });
               const stData = await stRes.json();
               if (stData.state) {
                 state = stripAdminCodes(stData.state);
                 saveLocalState(state);
               }
             } else {
-              await fetch('/api/sync', {
+              await fetch(apiUrl('/api/sync'), {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ clientId, replace: true, state }),
@@ -4408,7 +4416,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
               const pollOnce = async () => {
                 if (document.hidden) return;
                 try {
-                  const pr = await fetch(`/api/poll?since=${lastPolledRev}&clientId=${encodeURIComponent(clientId)}`, { cache: 'no-store' });
+                  const pr = await fetch(apiUrl(`/api/poll?since=${lastPolledRev}&clientId=${encodeURIComponent(clientId)}`), { cache: 'no-store' });
                   if (!pr.ok) return;
                   const pd = await pr.json();
                   if (pd.state && Number(pd.revision || 0) > lastPolledRev) {
@@ -4427,7 +4435,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
                 if (!document.hidden) pollOnce();
               });
             } else if (typeof EventSource !== 'undefined') {
-              eventSource = new EventSource(`/api/events?clientId=${encodeURIComponent(clientId)}`);
+              eventSource = new EventSource(apiUrl(`/api/events?clientId=${encodeURIComponent(clientId)}`));
               eventSource.addEventListener('state', (ev) => {
                 try {
                   const data = JSON.parse(ev.data);
@@ -4489,7 +4497,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     // Server-verified login when running on Netlify or Node relay
     if (syncMode === 'relay' && keeperConfiguredOnServer) {
       try {
-        const res = await fetch('/api/admin-login', {
+        const res = await fetch(apiUrl('/api/admin-login'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ adminId: cleanId, password: cleanPw }),
@@ -4547,7 +4555,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     const session = loadSession();
     if (syncMode === 'relay' && session?.adminToken) {
       try {
-        const res = await fetch('/api/admin-credentials', {
+        const res = await fetch(apiUrl('/api/admin-credentials'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -4584,7 +4592,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   function logoutKeeper() {
     const session = loadSession();
     if (syncMode === 'relay' && session?.adminToken) {
-      fetch('/api/admin-logout', {
+      fetch(apiUrl('/api/admin-logout'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: session.adminToken }),
@@ -4699,7 +4707,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 
     if (syncMode === 'relay' && keeperConfiguredOnServer) {
       try {
-        const res = await fetch('/api/user-register', {
+        const res = await fetch(apiUrl('/api/user-register'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ userId, handle: cleanHandle, password: cleanPw }),
@@ -4747,7 +4755,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 
     if (syncMode === 'relay' && keeperConfiguredOnServer) {
       try {
-        const res = await fetch('/api/invite-relogin', {
+        const res = await fetch(apiUrl('/api/invite-relogin'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ userId, password: cleanPw }),
@@ -4800,7 +4808,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 
     if (syncMode === 'relay' && keeperConfiguredOnServer) {
       try {
-        const res = await fetch('/api/user-login', {
+        const res = await fetch(apiUrl('/api/user-login'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ handle: cleanHandle, password: cleanPw }),
@@ -4844,7 +4852,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     const session = loadSession();
     if (syncMode === 'relay' && session?.adminToken) {
       try {
-        const res = await fetch('/api/admin-delete-user', {
+        const res = await fetch(apiUrl('/api/admin-delete-user'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
