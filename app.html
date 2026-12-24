@@ -4244,6 +4244,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       paperGrain: true,
       letterMode: false,     // open-letter journal reading view
       chime: true,
+      desktopNotif: false,   // browser message notifications
+      notifPreview: true,    // show message text inside notification popup
     };
     try {
       const raw = localStorage.getItem(PREFS_KEY);
@@ -4418,8 +4420,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 
             if (info.transport === 'poll') {
               lastPolledRev = Number(state?.revision || info.revision || 0);
+              let lastBgPoll = 0;
               const pollOnce = async () => {
-                if (document.hidden) return;
+                // Keep polling gently every ~8s when tab is hidden so message notifications fire reliably
+                if (document.hidden) {
+                  const now = Date.now();
+                  if (now - lastBgPoll < 7500) return;
+                  lastBgPoll = now;
+                }
                 try {
                   const pr = await fetch(apiUrl(`/api/poll?since=${lastPolledRev}&clientId=${encodeURIComponent(clientId)}`), { cache: 'no-store' });
                   if (!pr.ok) return;
@@ -7458,10 +7466,22 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
             `).join('')}
           </div>
         </div>
-        <label style="display:flex;align-items:center;justify-content:space-between;font-size:12.5px;color:var(--ink-soft);cursor:pointer;">
+        <label style="display:flex;align-items:center;justify-content:space-between;font-size:12.5px;color:var(--ink-soft);cursor:pointer;margin-bottom:8px;">
           <span>Subtle paper grain</span>
           <input type="checkbox" id="pref-grain" ${ui.prefs.paperGrain ? 'checked' : ''} style="accent-color:var(--accent);" />
         </label>
+        <div style="border-top:1px solid var(--border-soft);padding-top:9px;display:flex;flex-direction:column;gap:7px;">
+          <label style="display:flex;align-items:center;justify-content:space-between;font-size:12.5px;color:var(--ink-soft);cursor:pointer;">
+            <span>Message notifications</span>
+            <input type="checkbox" id="pref-notif" ${ui.prefs.desktopNotif && typeof Notification !== 'undefined' && Notification.permission === 'granted' ? 'checked' : ''} style="accent-color:var(--accent);" />
+          </label>
+          ${ui.prefs.desktopNotif ? `
+            <label style="display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--ink-muted);cursor:pointer;">
+              <span>Show message text in popup</span>
+              <input type="checkbox" id="pref-notif-preview" ${ui.prefs.notifPreview !== false ? 'checked' : ''} style="accent-color:var(--accent);" />
+            </label>
+          ` : ''}
+        </div>
       `;
     } else if (type === 'profile' && me) {
       preferAbove = true;
@@ -7479,6 +7499,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
             ? `<button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-copy-str="${esc(me.friendCode)}">${ICON.copy} Copy my Friend Code</button>`
             : (me.handle ? `<button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-copy-str="@${esc(me.handle)}">${ICON.copy} Copy my username</button>` : '')}
           <button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-open-modal="edit-profile">${ICON.edit} Edit name, mood & stamp</button>
+          <button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" id="quick-toggle-notif">${ICON.bellOff} Notifications: ${ui.prefs.desktopNotif && typeof Notification !== 'undefined' && Notification.permission === 'granted' ? 'On' : 'Off'}</button>
           ${me.role === 'admin' ? `<button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-nav="keys">${ICON.key} Open Keeper Studio</button>` : ''}
           <button type="button" class="btn btn-danger btn-sm" style="justify-content:flex-start;margin-top:4px;" id="sign-out-btn">${ICON.logout} Step out (sign out)</button>
         </div>
@@ -7550,6 +7571,73 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     popEl?.querySelectorAll('[data-set-font]').forEach((btn) => btn.addEventListener('click', () => updatePrefs({ fontSize: btn.dataset.setFont })));
     popEl?.querySelectorAll('[data-set-density]').forEach((btn) => btn.addEventListener('click', () => updatePrefs({ density: btn.dataset.setDensity })));
     document.getElementById('pref-grain')?.addEventListener('change', (e) => updatePrefs({ paperGrain: e.target.checked }));
+    document.getElementById('pref-notif')?.addEventListener('change', async (e) => {
+      if (!e.target.checked) {
+        updatePrefs({ desktopNotif: false });
+        showToast('Message notifications turned off');
+        return;
+      }
+      if (typeof Notification === 'undefined') {
+        e.target.checked = false;
+        showToast('Notifications are not supported in this browser');
+        return;
+      }
+      let perm = Notification.permission;
+      if (perm === 'default') {
+        try { perm = await Notification.requestPermission(); } catch {}
+      }
+      if (perm !== 'granted') {
+        e.target.checked = false;
+        updatePrefs({ desktopNotif: false });
+        showToast('Please allow notifications in browser settings');
+        return;
+      }
+      updatePrefs({ desktopNotif: true });
+      showToast('Message notifications enabled');
+      try {
+        new Notification('Herttyyynote notifications on', {
+          body: 'You will see a notification whenever a new message arrives.',
+          icon: 'icon-512.png',
+          badge: 'favicon-96.png',
+          tag: 'hn_test',
+        });
+      } catch {}
+    });
+    document.getElementById('pref-notif-preview')?.addEventListener('change', (e) => {
+      updatePrefs({ notifPreview: e.target.checked });
+      showToast(e.target.checked ? 'Message preview enabled in notifications' : 'Message text hidden in notifications');
+    });
+    document.getElementById('quick-toggle-notif')?.addEventListener('click', async () => {
+      if (ui.prefs.desktopNotif) {
+        updatePrefs({ desktopNotif: false });
+        showToast('Message notifications turned off');
+        renderPopover();
+        return;
+      }
+      if (typeof Notification === 'undefined') {
+        showToast('Notifications are not supported in this browser');
+        return;
+      }
+      let perm = Notification.permission;
+      if (perm === 'default') {
+        try { perm = await Notification.requestPermission(); } catch {}
+      }
+      if (perm !== 'granted') {
+        showToast('Please allow notifications in browser settings');
+        return;
+      }
+      updatePrefs({ desktopNotif: true });
+      showToast('Message notifications enabled');
+      try {
+        new Notification('Herttyyynote notifications on', {
+          body: 'You will see a notification whenever a new message arrives.',
+          icon: 'icon-512.png',
+          badge: 'favicon-96.png',
+          tag: 'hn_test',
+        });
+      } catch {}
+      renderPopover();
+    });
 
     popEl?.querySelectorAll('[data-copy-str]').forEach((btn) => btn.addEventListener('click', () => {
       copyText(btn.dataset.copyStr);
@@ -9074,29 +9162,96 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     }
   }
 
+  function updateTabTitle(me) {
+    const baseTitle = 'Herttyyynote — Quiet Letters by Invite Code';
+    if (!me) { document.title = baseTitle; return; }
+    const count = totalUnread(me.id);
+    document.title = count > 0 ? `(${count > 99 ? '99+' : count}) ${baseTitle}` : baseTitle;
+  }
+
+  async function fireMessageNotification(msg, conv, me) {
+    if (!ui.prefs.desktopNotif || !msg || !conv || !me) return;
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    if (msg.senderId === me.id || msg.type === 'system') return;
+    if (!Array.isArray(conv.memberIds) || !conv.memberIds.includes(me.id)) return;
+    if ((conv.mutedBy || []).includes(me.id)) return;
+
+    // Only popup when tab is in background OR user is viewing a different chat/screen
+    const isViewingSameThread = !document.hidden && ui.view === 'chats' && ui.activeConvId === conv.id;
+    if (isViewingSameThread) return;
+
+    const rawSender = getUser(msg.senderId);
+    const senderView = conv.type === 'group' ? safeMemberView(me, rawSender, conv) : (rawSender || { name: 'Friend' });
+    const title = conv.type === 'group'
+      ? `${senderView.name} · ${conv.title || 'Circle'}`
+      : senderView.name;
+
+    let body = 'Sent you a new encrypted note';
+    if (ui.prefs.notifPreview !== false) {
+      if (msg.type === 'voice') body = 'Sent a voice tape';
+      else if (msg.type === 'image') body = 'Shared a polaroid photo';
+      else if (msg.type === 'file') body = `Sent a file: ${msg.attachment?.name || 'attachment'}`;
+      else if (msg.type === 'stamp') body = 'Sent a postcard note';
+      else {
+        let plain = msgText(msg);
+        if (!plain && msg.enc && msg.enc.ct && window.HearthCrypto) {
+          try { plain = await window.HearthCrypto.decryptMessageObject(msg, conv); } catch {}
+        }
+        if (plain && !plain.startsWith('🔒')) {
+          body = plain.length > 140 ? plain.slice(0, 137) + '…' : plain;
+        }
+      }
+    }
+
+    try {
+      const n = new Notification(title, {
+        body,
+        icon: 'icon-512.png',
+        badge: 'favicon-96.png',
+        tag: conv.id,
+        renotify: true,
+      });
+      n.onclick = () => {
+        try { window.focus(); } catch {}
+        ui.view = 'chats';
+        ui.activeConvId = conv.id;
+        ui.mobileChatOpen = true;
+        Store.markConversationRead(conv.id, me.id);
+        render();
+        n.close();
+      };
+    } catch {}
+  }
+
   // ---------- Boot ----------
   async function boot() {
     bindDynamicViewport();
     await Store.init();
-    lastSeenMessageCount = Store.getState().messages.length;
+    const initMsgs = Store.getState().messages || [];
+    lastSeenMessageCount = initMsgs.length;
+    let lastSeenMsgIds = new Set(initMsgs.map((m) => m.id));
 
     Store.subscribe((nextState) => {
       const me = currentUser();
-      const newCount = nextState.messages.length;
-      const hadNewMessage = newCount > lastSeenMessageCount;
-      lastSeenMessageCount = newCount;
-      if (me && hadNewMessage) {
-        const newest = nextState.messages[nextState.messages.length - 1];
-        if (newest && newest.senderId !== me.id) {
-          const conv = nextState.conversations.find((c) => c.id === newest.conversationId);
-          const muted = conv && (conv.mutedBy || []).includes(me.id);
+      const allMsgs = nextState.messages || [];
+      const newMsgs = allMsgs.filter((m) => m && m.id && !lastSeenMsgIds.has(m.id));
+      lastSeenMessageCount = allMsgs.length;
+      lastSeenMsgIds = new Set(allMsgs.map((m) => m.id));
+
+      if (me && newMsgs.length) {
+        for (const newest of newMsgs) {
+          if (newest.senderId === me.id) continue;
+          const conv = (nextState.conversations || []).find((c) => c.id === newest.conversationId);
+          if (!conv || !conv.memberIds.includes(me.id)) continue;
+          const muted = (conv.mutedBy || []).includes(me.id);
           if (!muted) Ambient.playChime('receive');
-          if (ui.view === 'chats' && ui.activeConvId === newest.conversationId) {
+          fireMessageNotification(newest, conv, me);
+          if (!document.hidden && ui.view === 'chats' && ui.activeConvId === newest.conversationId) {
             Store.markConversationRead(newest.conversationId, me.id);
-            return;
           }
         }
       }
+      updateTabTitle(me);
       render();
     });
 
