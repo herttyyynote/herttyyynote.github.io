@@ -4629,6 +4629,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 
     const now = Date.now();
     const cleanHandle = normalizeHandle(profile.handle || '');
+    if (cleanHandle) {
+      const taken = state.users.find((u) => u && normalizeHandle(u.handle || '') === cleanHandle);
+      if (taken) {
+        return { ok: false, error: `Username "@${cleanHandle}" is already taken — choose a unique username.` };
+      }
+    }
     const newUser = {
       id: uid('u'),
       name: profile.name.trim().slice(0, 36),
@@ -4983,13 +4989,88 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     });
   }
 
+  function isHandleTakenLocally(rawHandle, excludeId = '') {
+    const clean = normalizeHandle(rawHandle || '');
+    if (!clean) return false;
+    return (state?.users || []).some((u) => u && u.id !== excludeId && normalizeHandle(u.handle || '') === clean);
+  }
+
+  async function checkHandleAvailable(rawHandle, excludeId = '') {
+    const clean = normalizeHandle(rawHandle || '');
+    if (clean.length < 3 || clean.length > 24) {
+      return { ok: true, handle: clean, available: false, error: 'Username must be 3–24 letters, numbers, or _ . -' };
+    }
+    if (syncMode === 'relay') {
+      try {
+        const res = await fetch(apiUrl(`/api/check-handle?handle=${encodeURIComponent(clean)}&excludeId=${encodeURIComponent(excludeId)}`), { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.ok) return data;
+        }
+      } catch {}
+    }
+    const taken = isHandleTakenLocally(clean, excludeId);
+    return {
+      ok: true,
+      handle: clean,
+      available: !taken,
+      error: taken ? `Username "@${clean}" is already taken — choose a unique username.` : null,
+    };
+  }
+
+  async function findUserByUsername(rawQuery, excludeId = '', isKeeper = false) {
+    const q = String(rawQuery || '').trim();
+    if (!q) return { ok: false, error: 'Please enter a username.' };
+    if (syncMode === 'relay') {
+      try {
+        const res = await fetch(apiUrl(`/api/find-user?q=${encodeURIComponent(q)}&excludeId=${encodeURIComponent(excludeId)}&isKeeper=${isKeeper ? '1' : '0'}`), { cache: 'no-store' });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok && data.user) {
+          // Merge matched peer straight into local cache so opening a live chat works instantaneously
+          const existingIdx = state.users.findIndex((u) => u.id === data.user.id);
+          if (existingIdx >= 0) {
+            state.users[existingIdx] = { ...state.users[existingIdx], ...data.user };
+          } else {
+            state.users.push({ ...data.user, friendCode: data.user.friendCode || '' });
+          }
+          saveLocalState(state);
+          return { ok: true, user: state.users.find((u) => u.id === data.user.id) || data.user, source: 'live' };
+        }
+        if (res.status === 404) {
+          return { ok: false, error: data.error || `No user found with exact username "${q}".`, source: 'live' };
+        }
+      } catch {}
+    }
+
+    // Offline / local fallback
+    const qHandle = normalizeHandle(q);
+    const qCode = normalizeCode(q);
+    const qLower = q.replace(/^@+/, '').trim().toLowerCase();
+    const deleted = new Set(state.deletedIds || []);
+    const active = (state.users || []).filter((u) => u && u.id !== excludeId && !deleted.has(`user:${u.id}`));
+    let found = qHandle ? active.find((u) => u.handle && normalizeHandle(u.handle) === qHandle) : null;
+    if (!found && isKeeper && qCode) found = active.find((u) => normalizeCode(u.friendCode) === qCode);
+    if (!found && qLower) found = active.find((u) => !normalizeHandle(u.handle || '') && String(u.name || '').trim().toLowerCase() === qLower);
+    if (!found) return { ok: false, error: `No user found with exact username "@${qHandle || q}".`, source: 'local' };
+    return { ok: true, user: found, source: 'local' };
+  }
+
   function updateUserProfile(userId, patch) {
+    const nextPatch = { ...patch };
+    if (Object.prototype.hasOwnProperty.call(nextPatch, 'handle')) {
+      const clean = normalizeHandle(nextPatch.handle || '');
+      if (clean && isHandleTakenLocally(clean, userId)) {
+        return { ok: false, error: `Username "@${clean}" is already taken.` };
+      }
+      nextPatch.handle = clean;
+    }
     commit((s) => {
       const u = s.users.find((x) => x.id === userId);
       if (u) {
-        Object.assign(u, patch, { updatedAt: Date.now(), lastSeen: Date.now() });
+        Object.assign(u, nextPatch, { updatedAt: Date.now(), lastSeen: Date.now() });
       }
     });
+    return { ok: true };
   }
 
   function touchPresence(userId) {
@@ -5364,7 +5445,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
           conversationId: welcomeConvId,
           senderId: keeper.id,
           type: 'text',
-          text: `Welcome to Herttyyynote, ${user.name}! Your 7-day temporary demo pass is active. Explore themes, soundscapes, cassette notes, and encrypted letters — when your 7 days end, permanent access will open for limited and unique users.`,
+          text: `Welcome to Herttyyynote, ${user.name}! Your unique searchable username is @${user.handle}. Your 7-day temporary demo pass is active — share @${user.handle} with friends so they can find you by exact username.`,
           enc: null,
           replyToId: null,
           stampId: null,
@@ -5424,6 +5505,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     decryptPendingMessages,
     lookupInviteCode,
     claimInviteCode,
+    checkHandleAvailable,
+    findUserByUsername,
     DEMO_KEY,
     isDemoCode,
     getDemoTrialStatus,
@@ -5524,6 +5607,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     filter: 'all',          // 'all' | 'unread' | 'groups' | 'archived'
     drawerSearch: '',
     peopleSearch: '',
+    peopleSearchResult: null,
+    peopleSearchError: '',
+    peopleSearching: false,
     threadSearchOpen: false,
     threadSearch: '',
     inspectorOpen: false,
@@ -6739,17 +6825,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     const isKeeper = me.role === 'admin';
     const others = st.users.filter((u) => u.id !== me.id);
     const queryRaw = (ui.peopleSearch || '').trim();
-    const queryHandle = Store.normalizeHandle(queryRaw);
-    const queryLower = queryRaw.replace(/^@+/, '').trim().toLowerCase();
-
-    // Non-keepers NEVER browse the directory — they only see an exact username match after searching
-    const matchedUser = !isKeeper && queryRaw
-      ? others.find((u) => {
-          const uh = u.handle ? Store.normalizeHandle(u.handle) : '';
-          if (uh) return queryHandle && uh === queryHandle;
-          return queryLower && String(u.name || '').trim().toLowerCase() === queryLower;
-        })
-      : null;
+    const matchedUser = !isKeeper ? ui.peopleSearchResult : null;
 
     const myDisplayTag = me.handle ? `@${me.handle}` : '';
 
@@ -6796,13 +6872,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
               ${isKeeper ? 'Open a letter by username or Friend Code' : 'Search by exact username'}
             </div>
             <form id="friend-code-form" class="add-by-code-row">
-              <input id="friend-code-input" class="input" type="text" placeholder="${isKeeper ? '@username or HN-XXXX' : '@username'}" value="${esc(ui.peopleSearch || '')}" autocomplete="off" />
-              <button type="submit" class="btn btn-primary btn-sm">${isKeeper ? 'Open letter' : 'Search'}</button>
+              <input id="friend-code-input" class="input" type="text" placeholder="${isKeeper ? '@username or HN-XXXX' : '@username'}" value="${esc(ui.peopleSearch || '')}" autocomplete="off" autocapitalize="none" spellcheck="false" />
+              <button type="submit" class="btn btn-primary btn-sm" ${ui.peopleSearching ? 'disabled' : ''}>${ui.peopleSearching ? 'Searching…' : (isKeeper ? 'Open letter' : 'Search')}</button>
               ${!isKeeper && queryRaw ? `<button type="button" class="btn btn-soft btn-sm" id="clear-people-search">Clear</button>` : ''}
               <span style="font-size:12.5px;color:var(--ink-muted);">
                 ${isKeeper
-                  ? 'Keeper search supports usernames and Friend Codes.'
-                  : 'Only exact username matches are shown — no browsing list.'}
+                  ? 'Live server search supports usernames and Friend Codes.'
+                  : 'Connected live to server · exact unique username match only.'}
               </span>
             </form>
           </div>
@@ -6811,9 +6887,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
             <div class="section-kicker" style="margin-bottom:12px;">
               ${isKeeper
                 ? `Approved circle directory (${others.length}) — Keeper only`
-                : queryRaw
-                  ? (matchedUser ? 'Exact match found' : 'No match found')
-                  : 'Directory is private — Keeper only'}
+                : ui.peopleSearching
+                  ? 'Searching live server…'
+                  : queryRaw
+                    ? (matchedUser ? 'Exact match found' : 'No match found')
+                    : 'Directory is private — Keeper only'}
             </div>
             ${isKeeper ? `
               <div class="people-grid">
@@ -6862,9 +6940,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
                   </div>
                 </article>
               </div>
+            ` : ui.peopleSearching ? `
+              <div class="panel-card" style="color:var(--ink-soft);font-size:14px;">
+                Checking live server for <strong>${esc(queryRaw)}</strong>…
+              </div>
             ` : queryRaw ? `
               <div class="panel-card" style="color:var(--ink-soft);font-size:14px;">
-                No member found for <strong>${esc(queryRaw)}</strong>. Ask your friend for their exact username and try again.
+                ${esc(ui.peopleSearchError || `No member found for "${queryRaw}".`)} Ask your friend for their exact unique username (e.g. from their profile card) and try again.
               </div>
             ` : `
               <div class="panel-card" style="color:var(--ink-soft);font-size:14px;">
@@ -7370,6 +7452,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       ui.popover = null;
       ui.activeConvId = null;
       ui.peopleSearch = '';
+      ui.peopleSearchResult = null;
+      ui.peopleSearchError = '';
+      ui.peopleSearching = false;
       ui.loginMode = 'user';
       ui.loginCodeInput = '';
       ui.userIdInput = '';
@@ -7665,28 +7750,45 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       document.getElementById('modal-cancel-btn')?.addEventListener('click', closeModal);
       document.getElementById('edit-profile-form')?.addEventListener('submit', async (e) => {
         e.preventDefault();
-        Store.updateUserProfile(me.id, {
+        const handleEl = document.getElementById('ep-handle');
+        const pwEl = document.getElementById('ep-pw');
+        const nextHandleRaw = handleEl ? handleEl.value.trim() : '';
+        const nextHandle = nextHandleRaw ? Store.normalizeHandle(nextHandleRaw) : '';
+        if (nextHandle && nextHandle !== Store.normalizeHandle(me.handle || '')) {
+          const avail = await Store.checkHandleAvailable(nextHandle, me.id);
+          if (!avail.available) {
+            showToast(avail.error || `Username "@${nextHandle}" is already taken.`);
+            return;
+          }
+        }
+        const profPatch = {
           name: document.getElementById('ep-name').value.trim() || me.name,
           mood: document.getElementById('ep-mood').value.trim(),
           bio: document.getElementById('ep-bio').value.trim(),
           tone: selTone,
           emblem: selEmblem,
-        });
-        const handleEl = document.getElementById('ep-handle');
-        const pwEl = document.getElementById('ep-pw');
+        };
+        if (handleEl && nextHandle && !(pwEl && (pwEl.value || '').trim().length > 0)) {
+          profPatch.handle = nextHandle;
+        }
+        const profRes = Store.updateUserProfile(me.id, profPatch);
+        if (profRes && !profRes.ok) {
+          showToast(profRes.error || 'Username already taken.');
+          return;
+        }
         if (handleEl && pwEl && (pwEl.value || '').trim().length > 0) {
           const r = await Store.registerUserCredentials({
             userId: me.id,
-            handle: handleEl.value.trim(),
+            handle: nextHandle || handleEl.value.trim(),
             password: pwEl.value,
           });
           if (!r.ok) {
-            showToast(r.error || 'Could not save Login ID');
+            showToast(r.error || 'Could not save unique username');
             return;
           }
-          showToast(`Saved desk card & Login ID @${r.handle}`);
+          showToast(`Saved desk card & unique username @${r.handle}`);
         } else {
-          showToast('Updated your desk card');
+          showToast(nextHandle ? `Updated profile (@${nextHandle})` : 'Updated your desk card');
         }
         closeModal();
       });
@@ -8021,12 +8123,19 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       if (!ui.pendingInvite) return;
       const cleanHandle = Store.normalizeHandle(ui.onboardHandle);
       if (cleanHandle.length < 3 || cleanHandle.length > 24) {
-        ui.loginError = 'Login ID must be 3–24 letters, numbers, or _ . -';
+        ui.loginError = 'Username must be 3–24 letters, numbers, or _ . -';
         render();
         return;
       }
       if ((ui.onboardPw || '').length < 6) {
         ui.loginError = 'Password must be at least 6 characters.';
+        render();
+        return;
+      }
+      // Check global uniqueness BEFORE claiming the invite key so nobody can copy another user's username
+      const avail = await Store.checkHandleAvailable(cleanHandle, '');
+      if (!avail.available) {
+        ui.loginError = avail.error || `Username "@${cleanHandle}" is already taken — choose a unique one.`;
         render();
         return;
       }
@@ -8583,43 +8692,51 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       });
     }
 
-    // People search events (Keeper: username or Friend Code; Members: exact username only)
+    // People search events (live server lookup — Keeper: username or Friend Code; Members: exact username only)
     document.getElementById('clear-people-search')?.addEventListener('click', () => {
       ui.peopleSearch = '';
+      ui.peopleSearchResult = null;
+      ui.peopleSearchError = '';
+      ui.peopleSearching = false;
       render();
     });
-    document.getElementById('friend-code-form')?.addEventListener('submit', (e) => {
+    document.getElementById('friend-code-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const rawInput = (document.getElementById('friend-code-input')?.value || '').trim();
       const isKeeper = me.role === 'admin';
       if (!rawInput) {
         ui.peopleSearch = '';
+        ui.peopleSearchResult = null;
+        ui.peopleSearchError = '';
+        ui.peopleSearching = false;
         render();
         return;
       }
-      if (!isKeeper) {
-        ui.peopleSearch = rawInput;
+      ui.peopleSearch = rawInput;
+      ui.peopleSearchResult = null;
+      ui.peopleSearchError = '';
+      ui.peopleSearching = true;
+      render();
+
+      const res = await Store.findUserByUsername(rawInput, me.id, isKeeper);
+      ui.peopleSearching = false;
+      if (!res.ok || !res.user) {
+        ui.peopleSearchResult = null;
+        ui.peopleSearchError = res.error || `No user found with exact username "${rawInput}".`;
+        if (isKeeper) showToast(ui.peopleSearchError);
         render();
         return;
       }
-      const asCode = Store.normalizeCode(rawInput);
-      const asHandle = Store.normalizeHandle(rawInput);
-      const asLower = rawInput.replace(/^@+/, '').trim().toLowerCase();
-      const found = Store.getState().users.find(
-        (u) => u.id !== me.id && (
-          Store.normalizeCode(u.friendCode) === asCode ||
-          (asHandle && u.handle && Store.normalizeHandle(u.handle) === asHandle) ||
-          (!u.handle && asLower && String(u.name || '').trim().toLowerCase() === asLower)
-        )
-      );
-      if (!found) {
-        showToast('No member found with that username or Friend Code');
+      if (isKeeper) {
+        const conv = Store.ensureDirectConversation(me.id, res.user.id);
+        ui.view = 'chats';
+        ui.activeConvId = conv.id;
+        ui.mobileChatOpen = true;
+        render();
         return;
       }
-      const conv = Store.ensureDirectConversation(me.id, found.id);
-      ui.view = 'chats';
-      ui.activeConvId = conv.id;
-      ui.mobileChatOpen = true;
+      ui.peopleSearchResult = res.user;
+      ui.peopleSearchError = '';
       render();
     });
     document.querySelectorAll('[data-delete-user]').forEach((btn) => {
