@@ -3740,6 +3740,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     }
     if (Array.isArray(s.conversations)) {
       s.conversations = s.conversations.filter((c) => c && !deleted.has(`conv:${c.id}`));
+      const tea = s.conversations.find((c) => c.id === 'conv_circle');
+      if (tea && typeof tea.hideMembersFromOthers !== 'boolean') {
+        tea.hideMembersFromOthers = true;
+      }
     }
     if (Array.isArray(s.messages)) {
       s.messages = s.messages.filter((m) => m && !deleted.has(`msg:${m.id}`));
@@ -4007,6 +4011,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
         description: 'A quiet shared room for slow updates, playlists, and little moments.',
         tone: 'sage',
         emblem: 'tea',
+        hideMembersFromOthers: true,
         memberIds: [keeperId, aanyaId, rohanId, meeraId],
         pinnedBy: [keeperId],
         mutedBy: [],
@@ -5769,21 +5774,30 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     return Store.getState()?.users.find((u) => u.id === id) || null;
   }
 
-  // Group privacy rule: regular / demo / invited members can only see another member's identity
-  // if they are the Keeper, themselves, or have already connected 1-on-1 via username search.
-  function canSeeIdentity(me, other) {
+  // Group privacy rule:
+  // - In rooms with hideMembersFromOthers (e.g. Sunday Tea Room, ON by default),
+  //   ONLY the Keeper can see other members (even if two members have a DM elsewhere!).
+  // - In other group rooms, members only see identities of people they connected with 1-on-1 via username.
+  function canSeeIdentity(me, other, conv = null) {
     if (!me || !other) return false;
     if (me.role === 'admin') return true;
     if (other.id === me.id) return true;
     if (other.role === 'admin') return true;
+    if (conv && conv.type === 'group' && (conv.hideMembersFromOthers === true || (conv.id === 'conv_circle' && conv.hideMembersFromOthers !== false))) {
+      return false;
+    }
     const convs = Store.getState()?.conversations || [];
     return convs.some((c) => c.type === 'dm' && c.memberIds.length === 2 && c.memberIds.includes(me.id) && c.memberIds.includes(other.id));
   }
 
-  function safeMemberView(me, other) {
+  function safeMemberView(me, other, conv = null) {
     if (!other) return { name: 'Private member', tone: 'walnut', emblem: 'lock', masked: true };
-    if (canSeeIdentity(me, other)) return { ...other, masked: false };
+    if (canSeeIdentity(me, other, conv)) return { ...other, masked: false };
     return { id: other.id, name: 'Private member', tone: 'slate', emblem: 'monogram', role: 'member', lastSeen: other.lastSeen, masked: true };
+  }
+
+  function isHiddenMembersRoom(conv) {
+    return Boolean(conv && conv.type === 'group' && (conv.hideMembersFromOthers === true || (conv.id === 'conv_circle' && conv.hideMembersFromOthers !== false)));
   }
 
   function isOnline(userId) {
@@ -6001,7 +6015,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       '',
     ];
     msgs.forEach((m) => {
-      const sender = getUser(m.senderId)?.name || 'System';
+      const rawSender = getUser(m.senderId);
+      const sender = m.senderId === me.id
+        ? 'You'
+        : (conv.type === 'group' ? safeMemberView(me, rawSender, conv).name : (rawSender?.name || 'System'));
       const time = new Date(m.createdAt).toLocaleString();
       lines.push(`**${sender}** _(${time})_: ${previewSnippet(m)}`);
     });
@@ -6486,7 +6503,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     }
     const isMe = msg.senderId === me.id;
     const rawSender = getUser(msg.senderId);
-    const sender = conv.type === 'group' && !isMe ? safeMemberView(me, rawSender) : (rawSender || { name: 'Friend', tone: 'walnut', emblem: 'monogram' });
+    const sender = conv.type === 'group' && !isMe ? safeMemberView(me, rawSender, conv) : (rawSender || { name: 'Friend', tone: 'walnut', emblem: 'monogram' });
     const showSender = (conv.type === 'group' || ui.prefs.letterMode) && !isMe && (!prevMsg || prevMsg.senderId !== msg.senderId || prevMsg.type === 'system');
     const showAvatar = !ui.prefs.letterMode
       ? (!isMe && (!prevMsg || prevMsg.senderId !== msg.senderId || prevMsg.type === 'system'))
@@ -6495,7 +6512,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     const replyTarget = msg.replyToId ? Store.getState().messages.find((m) => m.id === msg.replyToId) : null;
     const replyRawUser = replyTarget ? getUser(replyTarget.senderId) : null;
     const replyAuthor = replyTarget
-      ? (replyTarget.senderId === me.id ? 'You' : (conv.type === 'group' ? safeMemberView(me, replyRawUser).name : (replyRawUser?.name || 'Note')))
+      ? (replyTarget.senderId === me.id ? 'You' : (conv.type === 'group' ? safeMemberView(me, replyRawUser, conv).name : (replyRawUser?.name || 'Note')))
       : '';
 
     const othersRead = isMe && conv.memberIds.some((id) => id !== me.id && (msg.readBy || []).includes(id));
@@ -6567,7 +6584,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       <div class="note-row ${isMe ? 'is-me' : ''} ${ui.highlightMsgId === msg.id ? 'is-highlight' : ''} ${ui.selectedMsgId === msg.id ? 'is-actions-open' : ''}" id="msg-${msg.id}" data-note-row="${msg.id}">
         <span class="swipe-reply-hint" aria-hidden="true">${ICON.reply}</span>
         ${!isMe || ui.prefs.letterMode
-          ? (showAvatar ? Stamps.renderAvatar(sender, 'sm') : `<span class="note-avatar-spacer"></span>`)
+          ? (showAvatar
+              ? (sender.masked
+                  ? `<span class="wax-avatar wax-avatar--sm" style="background:var(--border);color:var(--ink-muted);flex-shrink:0;" aria-hidden="true">?</span>`
+                  : Stamps.renderAvatar(sender, 'sm'))
+              : `<span class="note-avatar-spacer"></span>`)
           : ''}
         <div class="note-col">
           ${showSender ? `<div class="note-sender-label">${esc(isMe ? 'You' : sender.name)}</div>` : ''}
@@ -6648,7 +6669,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     if (typing.length) {
       subtitleHtml = `<span style="color:var(--sage);font-style:italic;">${esc(typing.join(', '))} writing a note…</span>`;
     } else if (meta.isGroup) {
-      subtitleHtml = `${conv.memberIds.length} members · ${esc(conv.description || 'Shared quiet room')}`;
+      subtitleHtml = isHiddenMembersRoom(conv) && me.role !== 'admin'
+        ? `Private room · Members visible only to Keeper`
+        : `${conv.memberIds.length} members · ${esc(conv.description || 'Shared quiet room')}`;
     } else if (meta.peer) {
       const online = isOnline(meta.peer.id);
       subtitleHtml = online
@@ -6728,7 +6751,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
             ${(replyTarget || editTarget) ? `
               <div class="composer-context">
                 <div class="composer-context-body">
-                  <div class="composer-context-label">${editTarget ? 'Editing your note' : `Replying to ${replyTarget.senderId === me.id ? 'yourself' : esc(conv.type === 'group' ? safeMemberView(me, getUser(replyTarget.senderId)).name : (getUser(replyTarget.senderId)?.name || 'note'))}`}</div>
+                  <div class="composer-context-label">${editTarget ? 'Editing your note' : `Replying to ${replyTarget.senderId === me.id ? 'yourself' : esc(conv.type === 'group' ? safeMemberView(me, getUser(replyTarget.senderId), conv).name : (getUser(replyTarget.senderId)?.name || 'note'))}`}</div>
                   <div class="composer-context-text">${esc(previewSnippet(editTarget || replyTarget))}</div>
                 </div>
                 <button type="button" class="icon-btn" id="cancel-context" aria-label="Cancel">${ICON.close}</button>
@@ -6832,24 +6855,49 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
         </div>
 
         <div class="inspector-section">
-          <div class="section-kicker" style="margin:0;">In this room (${members.length})</div>
-          ${members.map((m) => {
-            const vm = safeMemberView(me, m);
+          ${(() => {
+            const hiddenMode = isHiddenMembersRoom(conv);
+            const isKeeper = me.role === 'admin';
+            const visibleMembers = hiddenMode && !isKeeper
+              ? members.filter((m) => m.id === me.id || m.role === 'admin')
+              : members;
             return `
-              <div class="inspector-member">
-                ${vm.masked ? `<span class="wax-avatar wax-avatar--sm" style="background:var(--border);color:var(--ink-muted);" aria-hidden="true">?</span>` : Stamps.renderAvatar(vm, 'sm')}
-                <div class="inspector-member-meta">
-                  <div class="inspector-member-name">${esc(vm.name)}${m.id === me.id ? ' (you)' : ''}</div>
-                  <div class="inspector-member-sub">
-                    ${vm.masked
-                      ? 'Hidden until you connect by username'
-                      : (isOnline(m.id) ? 'Here now' : `Last seen ${formatLastSeen(m.lastSeen)}`)}
-                  </div>
-                </div>
-                ${!vm.masked && m.role === 'admin' ? `<span class="badge badge-amber">Keeper</span>` : ''}
+              <div class="section-kicker" style="margin:0;">
+                ${hiddenMode && !isKeeper ? 'Room privacy' : `In this room (${members.length})`}
               </div>
+              ${conv.type === 'group' && isKeeper ? `
+                <div class="toggle-row" style="padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--canvas);margin-bottom:4px;">
+                  <div>
+                    <div style="font-size:12.5px;font-weight:500;">Hide members from each other</div>
+                    <div style="font-size:11px;color:var(--ink-muted);">Only you (Keeper) can see who is in this room.</div>
+                  </div>
+                  <button type="button" class="switch ${hiddenMode ? 'is-on' : ''}" id="toggle-hide-members" role="switch" aria-checked="${hiddenMode}"></button>
+                </div>
+              ` : ''}
+              ${hiddenMode && !isKeeper ? `
+                <div style="padding:9px 11px;border-radius:10px;border:1px dashed var(--border);background:var(--canvas);font-size:12px;color:var(--ink-soft);line-height:1.45;margin-bottom:4px;">
+                  Members are hidden in this room. Only the <strong>Keeper</strong> can see who is inside.
+                </div>
+              ` : ''}
+              ${visibleMembers.map((m) => {
+                const vm = safeMemberView(me, m, conv);
+                return `
+                  <div class="inspector-member">
+                    ${vm.masked ? `<span class="wax-avatar wax-avatar--sm" style="background:var(--border);color:var(--ink-muted);" aria-hidden="true">?</span>` : Stamps.renderAvatar(vm, 'sm')}
+                    <div class="inspector-member-meta">
+                      <div class="inspector-member-name">${esc(vm.name)}${m.id === me.id ? ' (you)' : ''}</div>
+                      <div class="inspector-member-sub">
+                        ${vm.masked
+                          ? 'Hidden until you connect by username'
+                          : (isOnline(m.id) ? 'Here now' : `Last seen ${formatLastSeen(m.lastSeen)}`)}
+                      </div>
+                    </div>
+                    ${!vm.masked && m.role === 'admin' ? `<span class="badge badge-amber">Keeper</span>` : ''}
+                  </div>
+                `;
+              }).join('')}
             `;
-          }).join('')}
+          })()}
         </div>
 
         ${photos.length ? `
@@ -8406,6 +8454,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
           showToast('Updated archive status');
         });
         document.getElementById('insp-export')?.addEventListener('click', () => exportTranscript(conv));
+        document.getElementById('toggle-hide-members')?.addEventListener('click', () => {
+          if (me.role !== 'admin') return;
+          const nextVal = !isHiddenMembersRoom(conv);
+          Store.updateConversation(conv.id, { hideMembersFromOthers: nextVal });
+          showToast(nextVal
+            ? 'Members hidden — only Keeper can see members in this room'
+            : 'Members visible to connected contacts');
+        });
         document.getElementById('room-pass-form')?.addEventListener('submit', (e) => {
           e.preventDefault();
           const val = document.getElementById('room-pass-input')?.value || '';
