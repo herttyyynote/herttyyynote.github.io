@@ -5145,21 +5145,22 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 
   const DEMO_KEY = 'DEMO-7DAYS';
   const DEMO_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
-  const DEMO_REGISTRY_KEY = 'herttyyynote_demo_registry_v1';
+  const DEMO_PROFILE_KEY = 'herttyyynote_demo_profile_v2';
 
-  function loadDemoRegistry() {
+  function loadDemoProfile() {
     try {
-      const raw = localStorage.getItem(DEMO_REGISTRY_KEY);
-      const parsed = raw ? JSON.parse(raw) : {};
-      return parsed && typeof parsed === 'object' ? parsed : {};
+      const raw = localStorage.getItem(DEMO_PROFILE_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed && typeof parsed === 'object' && parsed.userId ? parsed : null;
     } catch {
-      return {};
+      return null;
     }
   }
 
-  function saveDemoRegistry(reg) {
+  function saveDemoProfile(prof) {
     try {
-      localStorage.setItem(DEMO_REGISTRY_KEY, JSON.stringify(reg));
+      if (!prof) localStorage.removeItem(DEMO_PROFILE_KEY);
+      else localStorage.setItem(DEMO_PROFILE_KEY, JSON.stringify(prof));
     } catch {}
   }
 
@@ -5167,57 +5168,61 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     return normalizeCode(rawCode) === DEMO_KEY;
   }
 
-  function getDemoTrialStatus(rawEmail) {
-    const email = String(rawEmail || '').trim().toLowerCase();
-    if (!email) return { exists: false, expired: false, remainingMs: 0 };
-    const reg = loadDemoRegistry();
-    const rec = reg[email];
-    if (!rec) return { exists: false, expired: false, remainingMs: 0 };
-    const remainingMs = Math.max(0, Number(rec.expiresAt || 0) - Date.now());
+  function getDemoTrialStatus() {
+    const prof = loadDemoProfile();
+    if (!prof) return { exists: false, expired: false, remainingMs: 0, expiresAt: 0, userId: null };
+    const remainingMs = Math.max(0, Number(prof.expiresAt || 0) - Date.now());
     return {
       exists: true,
       expired: remainingMs <= 0,
-      startedAt: rec.startedAt,
-      expiresAt: rec.expiresAt,
+      startedAt: prof.startedAt,
+      expiresAt: prof.expiresAt,
       remainingMs,
-      userId: rec.userId,
+      userId: prof.userId,
+      name: prof.name || 'Guest',
     };
   }
 
-  function startDemoSession({ email, demoCode, displayName }) {
+  function startDemoSession({ demoCode, displayName }) {
     if (!isDemoCode(demoCode)) {
       return { ok: false, error: `Invalid demo key. Use ${DEMO_KEY} for 7-day temporary access.` };
     }
-    const cleanEmail = String(email || '').trim().toLowerCase();
-    const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail);
-    if (!emailOk) {
-      return { ok: false, error: 'Please enter a valid Google email address (e.g. name@gmail.com).' };
-    }
 
-    const reg = loadDemoRegistry();
-    if (reg[cleanEmail]) {
-      const prev = reg[cleanEmail];
-      if (Date.now() >= Number(prev.expiresAt || 0)) {
+    const existing = loadDemoProfile();
+    if (existing) {
+      const remainingMs = Math.max(0, Number(existing.expiresAt || 0) - Date.now());
+      if (remainingMs <= 0) {
         return {
           ok: false,
           expired: true,
-          error: 'This Google email already finished its 7-day demo. Use a new Google email or wait for permanent access from the Admin.',
+          error: 'Your 7-day demo on this browser has ended. Permanent access for limited and unique users is coming soon.',
         };
       }
-      return {
-        ok: false,
-        alreadyUsed: true,
-        error: 'This Google email has already used the demo key once. Please try with a different Google email to start a fresh 7-day trial.',
+      // Returning user on same browser profile -> restore their OLD remaining time (never reset to 7 days!)
+      let user = state.users.find((u) => u.id === existing.userId);
+      if (!user) {
+        return {
+          ok: false,
+          error: 'Your demo account was removed by the Keeper.',
+        };
+      }
+      const session = {
+        userId: user.id,
+        isDemoSession: true,
+        demoExpiresAt: existing.expiresAt,
+        signedInAt: Date.now(),
       };
+      saveSession(session);
+      return { ok: true, resumed: true, user, session, expiresAt: existing.expiresAt };
     }
 
     const now = Date.now();
     const expiresAt = now + DEMO_DURATION_MS;
-    const prefix = cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9._-]/g, '');
-    const cleanName = String(displayName || '').trim() || prefix || 'Guest';
-    const userId = 'demo_' + Math.random().toString(36).slice(2, 9) + '_' + now.toString(36).slice(-4);
-    const handleBase = normalizeHandle(prefix) || 'guest';
-    const handle = `${handleBase}_${now.toString(36).slice(-4)}`;
+    const cleanName = String(displayName || '').trim() || 'Guest';
+    const suffix = now.toString(36).slice(-4);
+    const userId = 'demo_' + Math.random().toString(36).slice(2, 9) + '_' + suffix;
+    const handleBase = normalizeHandle(cleanName) || 'guest';
+    const handle = `${handleBase}_${suffix}`;
 
     const tones = ['sage', 'clay', 'ochre', 'slate', 'plum'];
     const emblems = ['leaf', 'tea', 'mail', 'moon', 'star'];
@@ -5232,7 +5237,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       friendCode: makeFriendCode(),
       role: 'member',
       isDemo: true,
-      demoEmail: cleanEmail,
       demoStartedAt: now,
       demoExpiresAt: expiresAt,
       lastSeen: now,
@@ -5272,18 +5276,16 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       }
     });
 
-    reg[cleanEmail] = { userId, email: cleanEmail, name: user.name, startedAt: now, expiresAt };
-    saveDemoRegistry(reg);
+    saveDemoProfile({ userId, name: user.name, startedAt: now, expiresAt });
 
     const session = {
       userId,
       isDemoSession: true,
-      demoEmail: cleanEmail,
       demoExpiresAt: expiresAt,
       signedInAt: now,
     };
     saveSession(session);
-    return { ok: true, user, session, expiresAt };
+    return { ok: true, resumed: false, user, session, expiresAt };
   }
 
   function resetToDemo() {
@@ -5433,7 +5435,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     loginCodeInput: '',
     userIdInput: '',
     userPwInput: '',
-    demoEmailInput: '',
     demoNameInput: '',
     demoCodeInput: 'DEMO-7DAYS',
     getKeysOpen: false,
@@ -5927,11 +5928,17 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
             Sign in ${ICON.mail}
           </button>
         </form>
-      ` : ui.loginMode === 'demo' ? `
+      ` : ui.loginMode === 'demo' ? (() => {
+        const ds = Store.getDemoTrialStatus ? Store.getDemoTrialStatus() : { exists: false };
+        return `
         <div class="porch-kicker">7-day temporary pass · limited trial</div>
-        <h2 class="porch-form-title">Login with demo key</h2>
+        <h2 class="porch-form-title">${ds.exists && !ds.expired ? 'Continue your demo' : 'Login with demo key'}</h2>
         <p class="porch-form-desc">
-          Try ${esc(spaceName)} for <strong>7 days</strong> as a temporary user. Each Google email can start the demo only once.
+          ${ds.exists && ds.expired
+            ? 'Your 7-day demo on this browser profile has ended. Permanent access is coming soon.'
+            : ds.exists
+              ? `Your demo pass is already active on this browser — <strong>${formatDemoRemaining(ds.expiresAt)}</strong> remaining (timer won't reset).`
+              : `Try ${esc(spaceName)} for <strong>7 days</strong> as a temporary user. Your timer is tracked on this browser profile.`}
         </p>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:12px;border:1px dashed var(--border);background:var(--accent-soft);margin-bottom:14px;flex-wrap:wrap;">
           <div>
@@ -5944,24 +5951,22 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
           </div>
         </div>
         <form id="demo-login-form" style="display:flex;flex-direction:column;gap:11px;">
-          <div class="field">
-            <label class="field-label" for="demo-email-input">Google email</label>
-            <input id="demo-email-input" class="input" type="email" autocomplete="email" placeholder="you@gmail.com" value="${esc(ui.demoEmailInput)}" required />
-          </div>
-          <div class="field">
-            <label class="field-label" for="demo-name-input">Display name (optional)</label>
-            <input id="demo-name-input" class="input" type="text" maxlength="32" placeholder="Your nickname" value="${esc(ui.demoNameInput)}" />
-          </div>
+          ${!ds.exists ? `
+            <div class="field">
+              <label class="field-label" for="demo-name-input">Display name (optional)</label>
+              <input id="demo-name-input" class="input" type="text" maxlength="32" placeholder="Your nickname" value="${esc(ui.demoNameInput)}" />
+            </div>
+          ` : ''}
           <div class="field">
             <label class="field-label" for="demo-code-input">Demo key</label>
             <input id="demo-code-input" class="input mono" type="text" autocomplete="off" spellcheck="false" placeholder="DEMO-7DAYS" value="${esc(ui.demoCodeInput)}" required />
           </div>
           ${ui.loginError ? `<div class="porch-error" style="margin:0;">${esc(ui.loginError)}</div>` : ''}
-          <button type="submit" class="btn btn-primary" style="width:100%;padding:13px 20px;font-size:15px;margin-top:2px;">
-            Start 7-day demo ${ICON.mail}
+          <button type="submit" class="btn btn-primary" style="width:100%;padding:13px 20px;font-size:15px;margin-top:2px;" ${ds.exists && ds.expired ? 'disabled' : ''}>
+            ${ds.exists && ds.expired ? 'Demo expired' : ds.exists ? `Resume demo (${formatDemoRemaining(ds.expiresAt)})` : 'Start 7-day demo'} ${ICON.mail}
           </button>
         </form>
-      ` : `
+      `; })() : `
         <div class="porch-kicker">Invite-only entrance · no phone number</div>
         <h2 class="porch-form-title">Knock with your code</h2>
         <p class="porch-form-desc">
@@ -6005,7 +6010,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
                     </div>
                   </div>
                   <div style="font-size:11.5px;color:var(--ink-muted);line-height:1.45;">
-                    Valid for <strong>7 days</strong> temporary access. Once an email uses this key, entering again with the same email is blocked — try with a new Google email.
+                    Valid for <strong>7 days</strong> temporary access per browser profile. Reopening the site keeps your remaining time (never resets to 7 days).
                   </div>
                 </div>
               ` : ''}
@@ -6852,7 +6857,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
                         ${issuedCount > 0 ? `<span class="badge badge-amber">Inviter · ${issuedCount} key${issuedCount === 1 ? '' : 's'}</span>` : ''}
                       </div>
                       <div class="code-info-sub">
-                        ${u.isDemo ? `Temp demo (${esc(u.demoEmail || 'email')})` : (claimedKey ? `Joined with <span class="mono">${esc(claimedKey.code)}</span>` : 'No active invite key')}
+                        ${u.isDemo ? 'Temp 7-day demo pass' : (claimedKey ? `Joined with <span class="mono">${esc(claimedKey.code)}</span>` : 'No active invite key')}
                         ${u.mood ? ` · “${esc(u.mood)}”` : ''}
                       </div>
                     </div>
@@ -7640,7 +7645,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       ui.loginMode = 'demo';
       ui.loginError = '';
       render();
-      setTimeout(() => document.getElementById('demo-email-input')?.focus(), 30);
+      setTimeout(() => document.getElementById('demo-code-input')?.focus(), 30);
     });
     document.getElementById('toggle-get-keys')?.addEventListener('click', () => {
       ui.getKeysOpen = !ui.getKeysOpen;
@@ -7667,13 +7672,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       ui.getKeysOpen = false;
       ui.loginError = '';
       render();
-      setTimeout(() => document.getElementById('demo-email-input')?.focus(), 30);
+      setTimeout(() => document.getElementById('demo-name-input')?.focus() || document.getElementById('demo-code-input')?.focus(), 30);
     };
     document.getElementById('fill-demo-key-btn')?.addEventListener('click', useDemo);
     document.getElementById('panel-use-demo')?.addEventListener('click', useDemo);
-    document.getElementById('demo-email-input')?.addEventListener('input', (e) => {
-      ui.demoEmailInput = e.target.value;
-    });
     document.getElementById('demo-name-input')?.addEventListener('input', (e) => {
       ui.demoNameInput = e.target.value;
     });
@@ -7682,24 +7684,24 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     });
     document.getElementById('demo-login-form')?.addEventListener('submit', (e) => {
       e.preventDefault();
-      const email = document.getElementById('demo-email-input')?.value || '';
       const displayName = document.getElementById('demo-name-input')?.value || '';
       const demoCode = document.getElementById('demo-code-input')?.value || '';
-      const res = Store.startDemoSession({ email, demoCode, displayName });
+      const res = Store.startDemoSession({ demoCode, displayName });
       if (!res.ok) {
         ui.loginError = res.error;
         render();
         return;
       }
       ui.loginError = '';
-      ui.demoEmailInput = '';
       ui.demoNameInput = '';
       ui.getKeysOpen = false;
       ui.session = res.session;
       ui.view = 'chats';
       const firstConv = Store.getState().conversations.find((c) => c.memberIds.includes(res.user.id));
       ui.activeConvId = firstConv?.id || null;
-      showToast(`7-day demo active — welcome, ${res.user.name}`);
+      showToast(res.resumed
+        ? `Demo resumed — ${formatDemoRemaining(res.expiresAt)}`
+        : `7-day demo active — welcome, ${res.user.name}`);
       render();
     });
     document.getElementById('switch-to-keeper')?.addEventListener('click', () => {
@@ -7931,9 +7933,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     if (Store.isDemoCode && Store.isDemoCode(rawCode)) {
       ui.demoCodeInput = Store.DEMO_KEY || 'DEMO-7DAYS';
       ui.loginMode = 'demo';
-      ui.loginError = 'Enter a Google email below to start your 7-day temporary demo.';
+      ui.loginError = '';
       render();
-      setTimeout(() => document.getElementById('demo-email-input')?.focus(), 30);
+      setTimeout(() => document.getElementById('demo-code-input')?.focus(), 30);
       return;
     }
     const res = Store.claimInviteCode(rawCode);
