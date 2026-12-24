@@ -196,13 +196,16 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   outline-offset: 2px;
 }
 
-/* Delicate inline SVG paper grain */
+/* Delicate inline SVG paper grain (isolated on its own GPU layer so scrolling never repaints) */
 .paper-grain {
   position: fixed;
   inset: 0;
   pointer-events: none;
   z-index: 900;
   opacity: 0.032;
+  transform: translateZ(0);
+  will-change: transform;
+  contain: strict;
   background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E");
   background-size: 180px 180px;
 }
@@ -210,6 +213,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 [data-theme="dusk"] .paper-grain { opacity: 0.04; mix-blend-mode: overlay; }
 
 /* Soft scrollbars */
+* { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
 ::-webkit-scrollbar { width: 7px; height: 7px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 99px; }
@@ -398,7 +402,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
-  scroll-behavior: smooth;
+  touch-action: pan-y;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -427,7 +431,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   display: grid;
   grid-template-columns: 0.96fr 1.12fr;
   overflow: visible;
-  animation: fadeLift 0.45s var(--ease);
+  contain: layout style;
+  touch-action: pan-y;
+  animation: fadeLift 0.35s var(--ease);
 }
 
 .porch-left {
@@ -2367,12 +2373,32 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 }
 .swipe-reply-hint svg { width: 15px; height: 15px; }
 
-/* Smooth inertial scrolling everywhere */
+/* Smooth inertial scrolling & off-screen virtualization */
 .conv-list, .desk-scroll, .wide-page, .inspector, .porch-screen {
-  scroll-behavior: smooth;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
   touch-action: pan-y;
+  scrollbar-gutter: stable;
+}
+.note-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
+  touch-action: pan-y;
+}
+.conv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 66px;
+}
+.person-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
+}
+.code-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 68px;
+}
+.panel-card {
+  contain: layout style;
 }
 
 .wide-page {
@@ -2422,6 +2448,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 }
 
 @media (max-width: 820px) {
+  /* Disable costly full-screen blend modes & blurs on mobile GPUs for silky 60fps scroll */
+  [data-theme="dusk"] .paper-grain { mix-blend-mode: normal; opacity: 0.025; }
+  .thread-header, .composer-dock, .modal-backdrop, .popover { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
   .porch-screen {
     height: 100vh;
     height: var(--app-h, 100dvh);
@@ -7028,10 +7057,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     const me = currentUser();
 
     if (!me) {
+      const prevPorch = document.querySelector('.porch-screen');
+      const porchScrollTop = prevPorch ? prevPorch.scrollTop : 0;
       root.innerHTML = renderPorchDoor();
       bindPorchEvents();
       renderPopover();
       renderModal();
+      const nextPorch = document.querySelector('.porch-screen');
+      if (nextPorch && porchScrollTop > 0) nextPorch.scrollTop = porchScrollTop;
       return;
     }
 
@@ -7054,6 +7087,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     const preserveThreadSearch = activeEl && activeEl.id === 'thread-search-input';
     const deskScroll = document.getElementById('desk-scroll');
     const wasNearBottom = !deskScroll || (deskScroll.scrollHeight - deskScroll.scrollTop - deskScroll.clientHeight < 120);
+    const prevDeskTop = deskScroll ? deskScroll.scrollTop : 0;
+    const prevConvTop = document.querySelector('.conv-list')?.scrollTop || 0;
+    const prevWideTop = document.querySelector('.wide-page')?.scrollTop || 0;
+    const prevInspectorTop = document.querySelector('.inspector')?.scrollTop || 0;
 
     let contentHtml = '';
     if (ui.view === 'chats') {
@@ -7070,15 +7107,26 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     renderPopover();
     renderModal();
 
+    const newConvList = document.querySelector('.conv-list');
+    if (newConvList && prevConvTop > 0) newConvList.scrollTop = prevConvTop;
+    const newWidePage = document.querySelector('.wide-page');
+    if (newWidePage && prevWideTop > 0) newWidePage.scrollTop = prevWideTop;
+    const newInspector = document.querySelector('.inspector');
+    if (newInspector && prevInspectorTop > 0) newInspector.scrollTop = prevInspectorTop;
+    if (!wasNearBottom && prevDeskTop > 0) {
+      const ds = document.getElementById('desk-scroll');
+      if (ds) ds.scrollTop = prevDeskTop;
+    }
+
     if (preserveComposerFocus) {
       const el = document.getElementById('composer-input');
-      if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); autoSizeComposer(el); }
+      if (el) { el.focus({ preventScroll: true }); el.setSelectionRange(el.value.length, el.value.length); autoSizeComposer(el); }
     } else if (preserveSearchFocus) {
       const el = document.getElementById('drawer-search');
-      if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+      if (el) { el.focus({ preventScroll: true }); el.setSelectionRange(el.value.length, el.value.length); }
     } else if (preserveThreadSearch) {
       const el = document.getElementById('thread-search-input');
-      if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+      if (el) { el.focus({ preventScroll: true }); el.setSelectionRange(el.value.length, el.value.length); }
     }
 
     const newScroll = document.getElementById('desk-scroll');
@@ -8262,7 +8310,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     document.querySelectorAll('[data-note-row]').forEach((row) => {
       const col = row.querySelector('.note-col');
       if (!col) return;
-      let startX = 0, startY = 0, dx = 0, active = false, decided = false;
+      let startX = 0, startY = 0, dx = 0, active = false, decided = false, rafId = 0;
       row.addEventListener('touchstart', (e) => {
         if (e.touches.length !== 1 || e.touches[0].clientX < 28) return;
         startX = e.touches[0].clientX;
@@ -8282,11 +8330,17 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
         }
         if (decided) {
           dx = Math.max(0, Math.min(82, mx * 0.85));
-          col.style.transform = `translate3d(${dx}px, 0, 0)`;
-          row.classList.toggle('is-swipe-ready', dx >= 54);
+          if (!rafId) {
+            rafId = requestAnimationFrame(() => {
+              rafId = 0;
+              col.style.transform = `translate3d(${dx}px, 0, 0)`;
+              row.classList.toggle('is-swipe-ready', dx >= 54);
+            });
+          }
         }
       }, { passive: true });
       const endSwipe = () => {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
         if (!active) return;
         active = false;
         row.classList.remove('is-swiping', 'is-swipe-ready');
@@ -8295,20 +8349,29 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
           ui.replyToId = row.dataset.noteRow;
           ui.editingMsgId = null;
           render();
-          document.getElementById('composer-input')?.focus();
+          document.getElementById('composer-input')?.focus({ preventScroll: true });
         }
       };
       row.addEventListener('touchend', endSwipe, { passive: true });
       row.addEventListener('touchcancel', endSwipe, { passive: true });
     });
 
-    // Floating jump-to-bottom pill + smooth edge swipe-back gesture on mobile
+    // Floating jump-to-bottom pill (rAF-throttled) + smooth edge swipe-back gesture on mobile
     const scrollEl = document.getElementById('desk-scroll');
     const jumpBtn = document.getElementById('jump-bottom-btn');
     if (scrollEl && jumpBtn) {
+      let jumpRaf = 0;
+      let jumpVisible = false;
       const updateJumpBtn = () => {
-        const distFromBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
-        jumpBtn.classList.toggle('is-visible', distFromBottom > 180);
+        if (jumpRaf) return;
+        jumpRaf = requestAnimationFrame(() => {
+          jumpRaf = 0;
+          const next = (scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight) > 180;
+          if (next !== jumpVisible) {
+            jumpVisible = next;
+            jumpBtn.classList.toggle('is-visible', next);
+          }
+        });
       };
       scrollEl.addEventListener('scroll', updateJumpBtn, { passive: true });
       updateJumpBtn();
@@ -8321,7 +8384,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     const mainEl = document.querySelector('.desk-main');
     const drawerEl = document.querySelector('.drawer');
     if (shellEl && mainEl && drawerEl && window.innerWidth <= 820) {
-      let sx = 0, sy = 0, dragX = 0, tracking = false;
+      let sx = 0, sy = 0, dragX = 0, tracking = false, edgeRaf = 0;
       mainEl.addEventListener('touchstart', (e) => {
         if (!ui.mobileChatOpen || e.touches.length !== 1) return;
         if (e.touches[0].clientX <= 34) {
@@ -8338,14 +8401,20 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
         if (Math.abs(my) > Math.abs(mx) && mx < 16) { tracking = false; return; }
         if (mx > 0) {
           dragX = mx;
-          shellEl.classList.add('is-dragging-back');
-          const pct = Math.min(1, dragX / window.innerWidth);
-          mainEl.style.transform = `translate3d(${dragX}px, 0, 0)`;
-          drawerEl.style.transform = `translate3d(${-24 + pct * 24}%, 0, 0)`;
-          drawerEl.style.opacity = String(0.45 + pct * 0.55);
+          if (!edgeRaf) {
+            edgeRaf = requestAnimationFrame(() => {
+              edgeRaf = 0;
+              shellEl.classList.add('is-dragging-back');
+              const pct = Math.min(1, dragX / window.innerWidth);
+              mainEl.style.transform = `translate3d(${dragX}px, 0, 0)`;
+              drawerEl.style.transform = `translate3d(${-24 + pct * 24}%, 0, 0)`;
+              drawerEl.style.opacity = String(0.45 + pct * 0.55);
+            });
+          }
         }
       }, { passive: true });
       const finishEdge = () => {
+        if (edgeRaf) { cancelAnimationFrame(edgeRaf); edgeRaf = 0; }
         if (!tracking) return;
         tracking = false;
         shellEl.classList.remove('is-dragging-back');
@@ -8676,11 +8745,20 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     }
   });
 
-  // ---------- Dynamic Mobile Keyboard Viewport ----------
+  // ---------- Dynamic Mobile Keyboard Viewport (rAF-throttled) ----------
   function bindDynamicViewport() {
+    let lastH = 0;
+    let vpRaf = 0;
     const syncHeight = () => {
-      const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
-      document.documentElement.style.setProperty('--app-h', `${Math.round(h)}px`);
+      if (vpRaf) return;
+      vpRaf = requestAnimationFrame(() => {
+        vpRaf = 0;
+        const h = Math.round(window.visualViewport ? window.visualViewport.height : window.innerHeight);
+        if (h > 0 && h !== lastH) {
+          lastH = h;
+          document.documentElement.style.setProperty('--app-h', `${h}px`);
+        }
+      });
     };
     syncHeight();
     window.addEventListener('resize', syncHeight, { passive: true });
