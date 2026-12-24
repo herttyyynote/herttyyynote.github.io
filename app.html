@@ -5018,41 +5018,70 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     };
   }
 
-  async function findUserByUsername(rawQuery, excludeId = '', isKeeper = false) {
+  async function findUsersByUsername(rawQuery, excludeId = '', isKeeper = false) {
     const q = String(rawQuery || '').trim();
-    if (!q) return { ok: false, error: 'Please enter a username.' };
+    if (!q) return { ok: false, matches: [], error: 'Please enter a username.' };
     if (syncMode === 'relay') {
       try {
         const res = await fetch(apiUrl(`/api/find-user?q=${encodeURIComponent(q)}&excludeId=${encodeURIComponent(excludeId)}&isKeeper=${isKeeper ? '1' : '0'}`), { cache: 'no-store' });
         const data = await res.json().catch(() => ({}));
-        if (res.ok && data.ok && data.user) {
-          // Merge matched peer straight into local cache so opening a live chat works instantaneously
-          const existingIdx = state.users.findIndex((u) => u.id === data.user.id);
-          if (existingIdx >= 0) {
-            state.users[existingIdx] = { ...state.users[existingIdx], ...data.user };
-          } else {
-            state.users.push({ ...data.user, friendCode: data.user.friendCode || '' });
+        if (res.ok && data.ok && Array.isArray(data.matches) && data.matches.length) {
+          // Merge all matched peers straight into local cache so tapping Write a note opens live encrypted chat instantly
+          const merged = [];
+          for (const mu of data.matches) {
+            if (!mu || !mu.id) continue;
+            const existingIdx = state.users.findIndex((u) => u.id === mu.id);
+            if (existingIdx >= 0) {
+              state.users[existingIdx] = { ...state.users[existingIdx], ...mu };
+              merged.push(state.users[existingIdx]);
+            } else {
+              const entry = { ...mu, friendCode: mu.friendCode || '' };
+              state.users.push(entry);
+              merged.push(entry);
+            }
           }
           saveLocalState(state);
-          return { ok: true, user: state.users.find((u) => u.id === data.user.id) || data.user, source: 'live' };
+          return { ok: true, user: merged[0] || data.user, matches: merged, source: 'live' };
         }
         if (res.status === 404) {
-          return { ok: false, error: data.error || `No user found with exact username "${q}".`, source: 'live' };
+          return { ok: false, matches: [], error: data.error || `No user found matching "${q}".`, source: 'live' };
         }
       } catch {}
     }
 
-    // Offline / local fallback
+    // Offline / local fallback with exact + prefix + substring suggestions (min 2 chars)
     const qHandle = normalizeHandle(q);
     const qCode = normalizeCode(q);
     const qLower = q.replace(/^@+/, '').trim().toLowerCase();
     const deleted = new Set(state.deletedIds || []);
     const active = (state.users || []).filter((u) => u && u.id !== excludeId && !deleted.has(`user:${u.id}`));
-    let found = qHandle ? active.find((u) => u.handle && normalizeHandle(u.handle) === qHandle) : null;
-    if (!found && isKeeper && qCode) found = active.find((u) => normalizeCode(u.friendCode) === qCode);
-    if (!found && qLower) found = active.find((u) => !normalizeHandle(u.handle || '') && String(u.name || '').trim().toLowerCase() === qLower);
-    if (!found) return { ok: false, error: `No user found with exact username "@${qHandle || q}".`, source: 'local' };
-    return { ok: true, user: found, source: 'local' };
+    const seen = new Set();
+    const out = [];
+    const add = (u) => { if (u && !seen.has(u.id)) { seen.add(u.id); out.push(u); } };
+
+    if (qHandle) active.filter((u) => u.handle && normalizeHandle(u.handle) === qHandle).forEach(add);
+    if (isKeeper && qCode) active.filter((u) => normalizeCode(u.friendCode) === qCode).forEach(add);
+    if (qHandle.length >= 2) {
+      active.filter((u) => u.handle && normalizeHandle(u.handle).startsWith(qHandle)).forEach(add);
+      active.filter((u) => u.handle && normalizeHandle(u.handle).includes(qHandle)).forEach(add);
+    } else if (!out.length && qLower.length >= 2) {
+      active.filter((u) => !normalizeHandle(u.handle || '') && String(u.name || '').trim().toLowerCase() === qLower).forEach(add);
+    }
+    if (!out.length) {
+      return {
+        ok: false,
+        matches: [],
+        error: qHandle.length < 2
+          ? 'Type at least 2 characters of the username to see suggestions.'
+          : `No user found matching "@${qHandle || q}".`,
+        source: 'local',
+      };
+    }
+    return { ok: true, user: out[0], matches: out.slice(0, 15), source: 'local' };
+  }
+
+  async function findUserByUsername(rawQuery, excludeId = '', isKeeper = false) {
+    return findUsersByUsername(rawQuery, excludeId, isKeeper);
   }
 
   function updateUserProfile(userId, patch) {
@@ -5507,6 +5536,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     claimInviteCode,
     checkHandleAvailable,
     findUserByUsername,
+    findUsersByUsername,
     DEMO_KEY,
     isDemoCode,
     getDemoTrialStatus,
@@ -5608,6 +5638,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     drawerSearch: '',
     peopleSearch: '',
     peopleSearchResult: null,
+    peopleSearchMatches: [],
     peopleSearchError: '',
     peopleSearching: false,
     threadSearchOpen: false,
@@ -5736,6 +5767,23 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 
   function getUser(id) {
     return Store.getState()?.users.find((u) => u.id === id) || null;
+  }
+
+  // Group privacy rule: regular / demo / invited members can only see another member's identity
+  // if they are the Keeper, themselves, or have already connected 1-on-1 via username search.
+  function canSeeIdentity(me, other) {
+    if (!me || !other) return false;
+    if (me.role === 'admin') return true;
+    if (other.id === me.id) return true;
+    if (other.role === 'admin') return true;
+    const convs = Store.getState()?.conversations || [];
+    return convs.some((c) => c.type === 'dm' && c.memberIds.length === 2 && c.memberIds.includes(me.id) && c.memberIds.includes(other.id));
+  }
+
+  function safeMemberView(me, other) {
+    if (!other) return { name: 'Private member', tone: 'walnut', emblem: 'lock', masked: true };
+    if (canSeeIdentity(me, other)) return { ...other, masked: false };
+    return { id: other.id, name: 'Private member', tone: 'slate', emblem: 'monogram', role: 'member', lastSeen: other.lastSeen, masked: true };
   }
 
   function isOnline(userId) {
@@ -6437,14 +6485,18 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       return `<div class="sys-note">${esc(msg.text)}</div>`;
     }
     const isMe = msg.senderId === me.id;
-    const sender = getUser(msg.senderId) || { name: 'Friend', tone: 'walnut', emblem: 'monogram' };
+    const rawSender = getUser(msg.senderId);
+    const sender = conv.type === 'group' && !isMe ? safeMemberView(me, rawSender) : (rawSender || { name: 'Friend', tone: 'walnut', emblem: 'monogram' });
     const showSender = (conv.type === 'group' || ui.prefs.letterMode) && !isMe && (!prevMsg || prevMsg.senderId !== msg.senderId || prevMsg.type === 'system');
     const showAvatar = !ui.prefs.letterMode
       ? (!isMe && (!prevMsg || prevMsg.senderId !== msg.senderId || prevMsg.type === 'system'))
       : true;
 
     const replyTarget = msg.replyToId ? Store.getState().messages.find((m) => m.id === msg.replyToId) : null;
-    const replyAuthor = replyTarget ? (replyTarget.senderId === me.id ? 'You' : getUser(replyTarget.senderId)?.name || 'Note') : '';
+    const replyRawUser = replyTarget ? getUser(replyTarget.senderId) : null;
+    const replyAuthor = replyTarget
+      ? (replyTarget.senderId === me.id ? 'You' : (conv.type === 'group' ? safeMemberView(me, replyRawUser).name : (replyRawUser?.name || 'Note')))
+      : '';
 
     const othersRead = isMe && conv.memberIds.some((id) => id !== me.id && (msg.readBy || []).includes(id));
 
@@ -6676,7 +6728,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
             ${(replyTarget || editTarget) ? `
               <div class="composer-context">
                 <div class="composer-context-body">
-                  <div class="composer-context-label">${editTarget ? 'Editing your note' : `Replying to ${replyTarget.senderId === me.id ? 'yourself' : esc(getUser(replyTarget.senderId)?.name || 'note')}`}</div>
+                  <div class="composer-context-label">${editTarget ? 'Editing your note' : `Replying to ${replyTarget.senderId === me.id ? 'yourself' : esc(conv.type === 'group' ? safeMemberView(me, getUser(replyTarget.senderId)).name : (getUser(replyTarget.senderId)?.name || 'note'))}`}</div>
                   <div class="composer-context-text">${esc(previewSnippet(editTarget || replyTarget))}</div>
                 </div>
                 <button type="button" class="icon-btn" id="cancel-context" aria-label="Cancel">${ICON.close}</button>
@@ -6781,16 +6833,23 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 
         <div class="inspector-section">
           <div class="section-kicker" style="margin:0;">In this room (${members.length})</div>
-          ${members.map((m) => `
-            <div class="inspector-member">
-              ${Stamps.renderAvatar(m, 'sm')}
-              <div class="inspector-member-meta">
-                <div class="inspector-member-name">${esc(m.name)}${m.id === me.id ? ' (you)' : ''}</div>
-                <div class="inspector-member-sub">${isOnline(m.id) ? 'Here now' : `Last seen ${formatLastSeen(m.lastSeen)}`}</div>
+          ${members.map((m) => {
+            const vm = safeMemberView(me, m);
+            return `
+              <div class="inspector-member">
+                ${vm.masked ? `<span class="wax-avatar wax-avatar--sm" style="background:var(--border);color:var(--ink-muted);" aria-hidden="true">?</span>` : Stamps.renderAvatar(vm, 'sm')}
+                <div class="inspector-member-meta">
+                  <div class="inspector-member-name">${esc(vm.name)}${m.id === me.id ? ' (you)' : ''}</div>
+                  <div class="inspector-member-sub">
+                    ${vm.masked
+                      ? 'Hidden until you connect by username'
+                      : (isOnline(m.id) ? 'Here now' : `Last seen ${formatLastSeen(m.lastSeen)}`)}
+                  </div>
+                </div>
+                ${!vm.masked && m.role === 'admin' ? `<span class="badge badge-amber">Keeper</span>` : ''}
               </div>
-              ${m.role === 'admin' ? `<span class="badge badge-amber">Keeper</span>` : ''}
-            </div>
-          `).join('')}
+            `;
+          }).join('')}
         </div>
 
         ${photos.length ? `
@@ -6825,7 +6884,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     const isKeeper = me.role === 'admin';
     const others = st.users.filter((u) => u.id !== me.id);
     const queryRaw = (ui.peopleSearch || '').trim();
-    const matchedUser = !isKeeper ? ui.peopleSearchResult : null;
+    const matchedList = !isKeeper
+      ? (Array.isArray(ui.peopleSearchMatches) && ui.peopleSearchMatches.length
+          ? ui.peopleSearchMatches
+          : (ui.peopleSearchResult ? [ui.peopleSearchResult] : []))
+      : [];
 
     const myDisplayTag = me.handle ? `@${me.handle}` : '';
 
@@ -6878,7 +6941,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
               <span style="font-size:12.5px;color:var(--ink-muted);">
                 ${isKeeper
                   ? 'Live server search supports usernames and Friend Codes.'
-                  : 'Connected live to server · exact unique username match only.'}
+                  : 'Type 2+ letters (e.g. @golu) to see matching usernames — demo & invited users can all connect.'}
               </span>
             </form>
           </div>
@@ -6890,8 +6953,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
                 : ui.peopleSearching
                   ? 'Searching live server…'
                   : queryRaw
-                    ? (matchedUser ? 'Exact match found' : 'No match found')
-                    : 'Directory is private — Keeper only'}
+                    ? (matchedList.length ? `Matching usernames (${matchedList.length})` : 'No matching username found')
+                    : 'Directory is private — type a username above'}
             </div>
             ${isKeeper ? `
               <div class="people-grid">
@@ -6903,9 +6966,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
                         ${Stamps.renderAvatar(u, 'lg')}
                         <div style="min-width:0;">
                           <div class="person-card-name">${esc(u.name)}</div>
-                          <div style="display:flex;align-items:center;gap:6px;margin-top:3px;">
+                          <div style="display:flex;align-items:center;gap:6px;margin-top:3px;flex-wrap:wrap;">
                             ${online ? `<span class="badge badge-sage">Here now</span>` : `<span class="badge badge-neutral">${formatLastSeen(u.lastSeen)}</span>`}
                             ${u.role === 'admin' ? `<span class="badge badge-amber">Keeper</span>` : ''}
+                            ${u.isDemo ? `<span class="badge badge-neutral">Demo</span>` : ''}
                           </div>
                         </div>
                       </div>
@@ -6919,26 +6983,29 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
                   `;
                 }).join('')}
               </div>
-            ` : matchedUser ? `
+            ` : matchedList.length ? `
               <div class="people-grid">
-                <article class="person-card">
-                  <div class="person-card-top">
-                    ${Stamps.renderAvatar(matchedUser, 'lg')}
-                    <div style="min-width:0;">
-                      <div class="person-card-name">${esc(matchedUser.name)}</div>
-                      <div style="display:flex;align-items:center;gap:6px;margin-top:3px;">
-                        ${isOnline(matchedUser.id) ? `<span class="badge badge-sage">Here now</span>` : `<span class="badge badge-neutral">${formatLastSeen(matchedUser.lastSeen)}</span>`}
-                        ${matchedUser.role === 'admin' ? `<span class="badge badge-amber">Keeper</span>` : ''}
+                ${matchedList.map((mu) => `
+                  <article class="person-card">
+                    <div class="person-card-top">
+                      ${Stamps.renderAvatar(mu, 'lg')}
+                      <div style="min-width:0;">
+                        <div class="person-card-name">${esc(mu.name)}</div>
+                        <div style="display:flex;align-items:center;gap:6px;margin-top:3px;flex-wrap:wrap;">
+                          ${isOnline(mu.id) ? `<span class="badge badge-sage">Here now</span>` : `<span class="badge badge-neutral">${formatLastSeen(mu.lastSeen)}</span>`}
+                          ${mu.role === 'admin' ? `<span class="badge badge-amber">Keeper</span>` : ''}
+                          ${mu.isDemo ? `<span class="badge badge-neutral">Demo</span>` : ''}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                  <div class="person-card-mood">“${esc(matchedUser.mood || 'Quietly stopping by')}”</div>
-                  ${matchedUser.bio ? `<div class="person-card-bio">${esc(matchedUser.bio)}</div>` : `<div class="person-card-bio"></div>`}
-                  <div class="person-card-foot">
-                    <span class="mono" style="font-size:11.5px;color:var(--ink-muted);">${matchedUser.handle ? `@${esc(matchedUser.handle)}` : ''}</span>
-                    <button type="button" class="btn btn-soft btn-sm" data-dm-user="${matchedUser.id}">Write a note</button>
-                  </div>
-                </article>
+                    <div class="person-card-mood">“${esc(mu.mood || 'Quietly stopping by')}”</div>
+                    ${mu.bio ? `<div class="person-card-bio">${esc(mu.bio)}</div>` : `<div class="person-card-bio"></div>`}
+                    <div class="person-card-foot">
+                      <span class="mono" style="font-size:11.5px;color:var(--ink-muted);">${mu.handle ? `@${esc(mu.handle)}` : ''}</span>
+                      <button type="button" class="btn btn-soft btn-sm" data-dm-user="${mu.id}">Write a note</button>
+                    </div>
+                  </article>
+                `).join('')}
               </div>
             ` : ui.peopleSearching ? `
               <div class="panel-card" style="color:var(--ink-soft);font-size:14px;">
@@ -7193,6 +7260,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     const preserveComposerFocus = activeEl && activeEl.id === 'composer-input';
     const preserveSearchFocus = activeEl && activeEl.id === 'drawer-search';
     const preserveThreadSearch = activeEl && activeEl.id === 'thread-search-input';
+    const preservePeopleSearch = activeEl && activeEl.id === 'friend-code-input';
     const deskScroll = document.getElementById('desk-scroll');
     const wasNearBottom = !deskScroll || (deskScroll.scrollHeight - deskScroll.scrollTop - deskScroll.clientHeight < 120);
     const prevDeskTop = deskScroll ? deskScroll.scrollTop : 0;
@@ -7234,6 +7302,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       if (el) { el.focus({ preventScroll: true }); el.setSelectionRange(el.value.length, el.value.length); }
     } else if (preserveThreadSearch) {
       const el = document.getElementById('thread-search-input');
+      if (el) { el.focus({ preventScroll: true }); el.setSelectionRange(el.value.length, el.value.length); }
+    } else if (preservePeopleSearch) {
+      const el = document.getElementById('friend-code-input');
       if (el) { el.focus({ preventScroll: true }); el.setSelectionRange(el.value.length, el.value.length); }
     }
 
@@ -7453,6 +7524,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       ui.activeConvId = null;
       ui.peopleSearch = '';
       ui.peopleSearchResult = null;
+      ui.peopleSearchMatches = [];
       ui.peopleSearchError = '';
       ui.peopleSearching = false;
       ui.loginMode = 'user';
@@ -8692,52 +8764,88 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       });
     }
 
-    // People search events (live server lookup — Keeper: username or Friend Code; Members: exact username only)
-    document.getElementById('clear-people-search')?.addEventListener('click', () => {
-      ui.peopleSearch = '';
-      ui.peopleSearchResult = null;
-      ui.peopleSearchError = '';
-      ui.peopleSearching = false;
-      render();
-    });
-    document.getElementById('friend-code-form')?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const rawInput = (document.getElementById('friend-code-input')?.value || '').trim();
+    // People search events (live server autocomplete suggestions — works for ALL users: demo <-> demo <-> invited!)
+    const runLivePeopleSearch = async (rawInput, isSubmit = false) => {
       const isKeeper = me.role === 'admin';
+      const cleaned = Store.normalizeHandle(rawInput);
+      ui.peopleSearch = rawInput;
       if (!rawInput) {
-        ui.peopleSearch = '';
         ui.peopleSearchResult = null;
+        ui.peopleSearchMatches = [];
         ui.peopleSearchError = '';
         ui.peopleSearching = false;
         render();
         return;
       }
-      ui.peopleSearch = rawInput;
-      ui.peopleSearchResult = null;
-      ui.peopleSearchError = '';
-      ui.peopleSearching = true;
-      render();
-
-      const res = await Store.findUserByUsername(rawInput, me.id, isKeeper);
-      ui.peopleSearching = false;
-      if (!res.ok || !res.user) {
+      if (!isSubmit && cleaned.length < 2) {
         ui.peopleSearchResult = null;
-        ui.peopleSearchError = res.error || `No user found with exact username "${rawInput}".`;
-        if (isKeeper) showToast(ui.peopleSearchError);
+        ui.peopleSearchMatches = [];
+        ui.peopleSearchError = 'Type at least 2 characters of the username to see suggestions.';
+        ui.peopleSearching = false;
         render();
         return;
       }
-      if (isKeeper) {
-        const conv = Store.ensureDirectConversation(me.id, res.user.id);
+      ui._peopleReqId = (ui._peopleReqId || 0) + 1;
+      const reqId = ui._peopleReqId;
+      ui.peopleSearching = true;
+      ui.peopleSearchError = '';
+      if (isSubmit) render();
+
+      const res = await Store.findUsersByUsername(rawInput, me.id, isKeeper);
+      if (reqId !== ui._peopleReqId) return;
+      ui.peopleSearching = false;
+      if (!res.ok || !Array.isArray(res.matches) || !res.matches.length) {
+        ui.peopleSearchResult = null;
+        ui.peopleSearchMatches = [];
+        ui.peopleSearchError = res.error || `No user found matching "${rawInput}".`;
+        if (isSubmit && isKeeper) showToast(ui.peopleSearchError);
+        render();
+        return;
+      }
+      if (isSubmit && isKeeper && res.matches.length === 1) {
+        const conv = Store.ensureDirectConversation(me.id, res.matches[0].id);
         ui.view = 'chats';
         ui.activeConvId = conv.id;
         ui.mobileChatOpen = true;
         render();
         return;
       }
-      ui.peopleSearchResult = res.user;
+      ui.peopleSearchResult = res.matches[0];
+      ui.peopleSearchMatches = res.matches;
       ui.peopleSearchError = '';
       render();
+    };
+
+    document.getElementById('clear-people-search')?.addEventListener('click', () => {
+      clearTimeout(ui._peopleTimer);
+      ui.peopleSearch = '';
+      ui.peopleSearchResult = null;
+      ui.peopleSearchMatches = [];
+      ui.peopleSearchError = '';
+      ui.peopleSearching = false;
+      render();
+    });
+    document.getElementById('friend-code-input')?.addEventListener('input', (e) => {
+      const val = e.target.value;
+      ui.peopleSearch = val;
+      clearTimeout(ui._peopleTimer);
+      if (!val.trim()) {
+        ui.peopleSearchResult = null;
+        ui.peopleSearchMatches = [];
+        ui.peopleSearchError = '';
+        ui.peopleSearching = false;
+        render();
+        return;
+      }
+      ui._peopleTimer = setTimeout(() => {
+        runLivePeopleSearch(val.trim(), false);
+      }, 220);
+    });
+    document.getElementById('friend-code-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      clearTimeout(ui._peopleTimer);
+      const rawInput = (document.getElementById('friend-code-input')?.value || '').trim();
+      runLivePeopleSearch(rawInput, true);
     });
     document.querySelectorAll('[data-delete-user]').forEach((btn) => {
       btn.addEventListener('click', () => openModal('delete-user', { userId: btn.dataset.deleteUser }));
