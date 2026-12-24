@@ -171,16 +171,27 @@ html, body {
   margin: 0;
   padding: 0;
   height: 100%;
+  height: -webkit-fill-available;
+  width: 100%;
   background: var(--canvas);
   color: var(--ink);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
   overflow: hidden;
 }
 
 button, input, textarea, select {
   font-family: inherit;
   color: inherit;
+}
+
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+textarea,
+button {
+  -webkit-appearance: none;
+  appearance: none;
 }
 
 button {
@@ -222,8 +233,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 /* ---------- Utility & Shared Components ---------- */
 .app-root {
   height: 100vh;
+  height: -webkit-fill-available;
   height: var(--app-h, 100dvh);
-  width: 100vw;
+  width: 100%;
   position: relative;
   overflow: hidden;
   background:
@@ -689,8 +701,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
    ============================================================================ */
 .desk-shell {
   height: 100vh;
-  height: 100dvh;
-  width: 100vw;
+  height: -webkit-fill-available;
+  height: var(--app-h, 100dvh);
+  width: 100%;
   display: grid;
   grid-template-columns: 70px 328px 1fr;
   overflow: hidden;
@@ -2453,13 +2466,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   .thread-header, .composer-dock, .modal-backdrop, .popover { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
   .porch-screen {
     height: 100vh;
+    height: -webkit-fill-available;
     height: var(--app-h, 100dvh);
     justify-content: flex-start;
-    padding: calc(18px + env(safe-area-inset-top)) 14px calc(110px + env(safe-area-inset-bottom));
+    padding: calc(56px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) calc(110px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));
   }
   .porch-topbar {
     top: calc(10px + env(safe-area-inset-top));
-    right: 14px;
+    right: calc(14px + env(safe-area-inset-right));
   }
   .porch-card { grid-template-columns: 1fr; margin: 0; flex-shrink: 0; }
   .porch-left { border-right: none; border-bottom: 1px dashed var(--border); border-radius: var(--radius-xl) var(--radius-xl) 0 0; padding: 20px 16px; }
@@ -3444,8 +3458,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 
   function setRoomPassphrase(convId, pass) {
     const clean = String(pass || '');
-    if (!clean) localStorage.removeItem(PASS_KEY_PREFIX + convId);
-    else localStorage.setItem(PASS_KEY_PREFIX + convId, clean);
+    try {
+      if (!clean) localStorage.removeItem(PASS_KEY_PREFIX + convId);
+      else localStorage.setItem(PASS_KEY_PREFIX + convId, clean);
+    } catch {}
     clearRoomCaches(convId);
   }
 
@@ -4198,11 +4214,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   }
 
   function saveSession(session) {
-    if (!session) {
-      localStorage.removeItem(SESSION_KEY);
-      return;
-    }
-    localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    try {
+      if (!session) {
+        localStorage.removeItem(SESSION_KEY);
+        return;
+      }
+      localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    } catch {}
   }
 
   function loadPrefs() {
@@ -7768,8 +7786,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     });
     const copyDemo = () => {
       const k = Store.DEMO_KEY || 'DEMO-7DAYS';
-      navigator.clipboard?.writeText(k).catch(() => {});
-      showToast(`Copied ${k}`);
+      copyText(k, `Copied ${k}`);
     };
     document.getElementById('copy-demo-key-btn')?.addEventListener('click', copyDemo);
     document.getElementById('panel-copy-demo')?.addEventListener('click', copyDemo);
