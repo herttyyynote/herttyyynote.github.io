@@ -4616,6 +4616,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     if (invite.claimedByUserId) {
       const existingUser = state.users.find((u) => u.id === invite.claimedByUserId);
       if (existingUser) {
+        if (existingUser.plan === 'sub21' && existingUser.subscriptionExpiresAt && Date.now() >= Number(existingUser.subscriptionExpiresAt)) {
+          return { ok: false, error: 'Your 21-day subscription pass has expired. Get a new ₹7 · 21-Day Pass to continue.' };
+        }
         let localHasPw = false;
         try {
           const map = JSON.parse(localStorage.getItem(USER_AUTH_KEY) || '{}') || {};
@@ -4641,12 +4644,16 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
         return { ok: false, error: `Username "@${cleanHandle}" is already taken — choose a unique username.` };
       }
     }
+    const isSub21 = invite.plan === 'sub21' || String(invite.code || '').toUpperCase().startsWith('SUB21-');
+    const subDays = Number(invite.durationDays || 21);
+    const subExp = isSub21 ? (now + subDays * 24 * 60 * 60 * 1000) : null;
     const newUser = {
       id: uid('u'),
       name: profile.name.trim().slice(0, 36),
       handle: cleanHandle || '',
       friendCode: makeFriendCode(),
       role: 'member',
+      ...(isSub21 ? { plan: 'sub21', subscriptionExpiresAt: subExp, amountInr: Number(invite.amountInr || 7) } : {}),
       tone: profile.tone || 'terracotta',
       emblem: profile.emblem || 'monogram',
       mood: (profile.mood || 'Just stepped through the porch door').trim().slice(0, 72),
@@ -4662,6 +4669,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       if (ic) {
         ic.claimedByUserId = newUser.id;
         ic.uses = Number(ic.uses || 0) + 1;
+        if (isSub21) {
+          ic.plan = 'sub21';
+          ic.subscriptionExpiresAt = subExp;
+        }
         ic.updatedAt = now;
       }
       // Introduce the newcomer to the Keeper automatically
@@ -5636,6 +5647,151 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     return { ok: true, requests: list };
   }
 
+  async function fetchSubQr() {
+    try {
+      const res = await fetch(apiUrl('/api/sub-qr'), { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) return { ok: true, hasQr: Boolean(data.hasQr), qrDataUrl: data.qrDataUrl || '', amount: data.amount || 7, durationDays: data.durationDays || 21 };
+    } catch {}
+    return { ok: false, hasQr: false, qrDataUrl: '', amount: 7, durationDays: 21 };
+  }
+
+  async function submitSubPayment({ email, whatsapp, utr, userId = '', handle = '', name = '' }) {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanWa = String(whatsapp || '').trim();
+    const cleanUtr = String(utr || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      return { ok: false, error: 'Please enter a valid email address.' };
+    }
+    if (cleanWa.replace(/\D/g, '').length < 7 || cleanWa.replace(/\D/g, '').length > 15) {
+      return { ok: false, error: 'Please enter a valid WhatsApp number (7–15 digits).' };
+    }
+    if (cleanUtr.length < 8) {
+      return { ok: false, error: 'Please enter a valid UTR / Reference ID (min 8 chars).' };
+    }
+    try {
+      const res = await fetch(apiUrl('/api/sub-payments'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, whatsapp: cleanWa, utr: cleanUtr, userId, handle, name }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) return data;
+      return { ok: false, error: data.error || 'Could not submit payment.' };
+    } catch {
+      return { ok: false, error: 'Network error — please try again.' };
+    }
+  }
+
+  async function checkSubPaymentStatus({ email, utr }) {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanUtr = String(utr || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!cleanEmail || !cleanUtr) {
+      return { ok: false, error: 'Enter both your email ID and UTR / Reference ID.' };
+    }
+    try {
+      const res = await fetch(apiUrl('/api/sub-payments/status'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, utr: cleanUtr }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) return data;
+      return { ok: false, error: data.error || 'Payment not found.' };
+    } catch {
+      return { ok: false, error: 'Network error — please try again.' };
+    }
+  }
+
+  async function fetchAdminIncome() {
+    const session = loadSession();
+    if (!session?.adminToken) return { ok: false, error: 'Keeper session required.', payments: [], summary: { totalVerified: 0, totalPending: 0, verifiedCount: 0, pendingCount: 0, rejectedCount: 0, currency: 'INR' }, config: { hasQr: false, qrDataUrl: '', privatePayoutUpi: '' } };
+    try {
+      const res = await fetch(apiUrl('/api/admin-income'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: session.adminToken }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) return data;
+      return { ok: false, error: data.error || 'Could not load income data.', payments: [], summary: { totalVerified: 0, totalPending: 0, verifiedCount: 0, pendingCount: 0, rejectedCount: 0, currency: 'INR' }, config: { hasQr: false, qrDataUrl: '', privatePayoutUpi: '' } };
+    } catch {
+      return { ok: false, error: 'Network error while loading income data.', payments: [], summary: { totalVerified: 0, totalPending: 0, verifiedCount: 0, pendingCount: 0, rejectedCount: 0, currency: 'INR' }, config: { hasQr: false, qrDataUrl: '', privatePayoutUpi: '' } };
+    }
+  }
+
+  async function updateAdminIncomeConfig({ qrDataUrl, privatePayoutUpi } = {}) {
+    const session = loadSession();
+    if (!session?.adminToken) return { ok: false, error: 'Keeper session required.' };
+    const payload = { token: session.adminToken };
+    if (typeof qrDataUrl === 'string') payload.qrDataUrl = qrDataUrl;
+    if (typeof privatePayoutUpi === 'string') payload.privatePayoutUpi = privatePayoutUpi;
+    try {
+      const res = await fetch(apiUrl('/api/admin-income/config'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) return data;
+      return { ok: false, error: data.error || 'Could not save settings.' };
+    } catch {
+      return { ok: false, error: 'Network error while saving settings.' };
+    }
+  }
+
+  async function updateAdminIncomePayment(id, action) {
+    const session = loadSession();
+    if (!session?.adminToken) return { ok: false, error: 'Keeper session required.' };
+    try {
+      const res = await fetch(apiUrl('/api/admin-income/update'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: session.adminToken, id, action }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        if (data.state) {
+          state = stripAdminCodes(data.state);
+          lastPolledRev = Math.max(lastPolledRev, Number(data.revision || state.revision || 0));
+          saveLocalState(state);
+          broadcastLocalUpdate();
+          notify();
+        }
+        return data;
+      }
+      return { ok: false, error: data.error || 'Could not update payment.' };
+    } catch {
+      return { ok: false, error: 'Network error while updating payment.' };
+    }
+  }
+
+  async function extendCustomerSubscription(userId, days = 21) {
+    const session = loadSession();
+    if (!session?.adminToken) return { ok: false, error: 'Keeper session required.' };
+    try {
+      const res = await fetch(apiUrl('/api/admin-extend-sub'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: session.adminToken, userId, days }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        if (data.state) {
+          state = stripAdminCodes(data.state);
+          lastPolledRev = Math.max(lastPolledRev, Number(data.revision || state.revision || 0));
+          saveLocalState(state);
+          broadcastLocalUpdate();
+          notify();
+        }
+        return data;
+      }
+      return { ok: false, error: data.error || 'Could not extend subscription.' };
+    } catch {
+      return { ok: false, error: 'Network error while extending subscription.' };
+    }
+  }
+
   function resetToDemo() {
     const fresh = createSeedState();
     state = fresh;
@@ -5684,6 +5840,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     submitCodeRequest,
     fetchAdminCodeRequests,
     updateAdminCodeRequest,
+    fetchSubQr,
+    submitSubPayment,
+    checkSubPaymentStatus,
+    fetchAdminIncome,
+    updateAdminIncomeConfig,
+    updateAdminIncomePayment,
+    extendCustomerSubscription,
     mintInviteCodes,
     toggleInviteCode,
     unbindInviteCode,
@@ -5805,6 +5968,27 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     adminCodeReqsLoading: false,
     adminCodeReqsError: '',
     adminCodeReqsLoaded: false,
+    // ₹7 · 21-Day Pass & Keeper Income
+    toggleSub21Open: true,
+    subQrUrl: '',
+    subQrLoaded: false,
+    subEmailInput: '',
+    subWaInput: '',
+    subUtrInput: '',
+    subSubmitting: false,
+    subError: '',
+    subSuccessMsg: '',
+    subStatusEmail: '',
+    subStatusUtr: '',
+    subStatusResult: null,
+    subStatusError: '',
+    subStatusChecking: false,
+    adminIncomeSummary: { totalVerified: 0, totalPending: 0, verifiedCount: 0, pendingCount: 0, rejectedCount: 0, currency: 'INR' },
+    adminPayments: [],
+    adminIncomeConfig: { hasQr: false, qrDataUrl: '', privatePayoutUpi: '' },
+    adminIncomeLoading: false,
+    adminIncomeError: '',
+    adminUpiDraft: '',
     adminIdInput: '',
     adminPwInput: '',
     adminShowPw: false,
@@ -5896,6 +6080,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       Store.saveSession(null);
       ui.session = null;
       ui.loginError = 'Your account is no longer active.';
+      return null;
+    }
+    if (found.role !== 'admin' && found.plan === 'sub21' && found.subscriptionExpiresAt && Date.now() >= Number(found.subscriptionExpiresAt)) {
+      Store.saveSession(null);
+      ui.session = null;
+      ui.loginError = 'Your 21-day subscription pass has expired. Renew with the ₹7 · 21-Day Pass to continue.';
+      return null;
     }
     return found;
   }
@@ -6411,6 +6602,77 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
             </div>
 
             <div style="border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--paper);">
+              <button type="button" id="toggle-sub21-panel" style="width:100%;display:flex;align-items:center;justify-content:space-between;padding:10px 12px;background:transparent;border:0;color:var(--ink);cursor:pointer;font-size:13.5px;font-weight:500;">
+                <span>₹7 · 21-Day Pass</span>
+                <span style="display:inline-flex;align-items:center;gap:6px;">
+                  <span class="badge badge-amber" style="font-size:10.5px;">₹7 / 21 days</span>
+                  <span style="font-size:10px;color:var(--ink-muted);">${ui.toggleSub21Open ? '▲' : '▼'}</span>
+                </span>
+              </button>
+              ${ui.toggleSub21Open ? `
+                <div style="padding:10px 12px 12px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:9px;">
+                  <div style="font-size:11.8px;color:var(--ink-soft);line-height:1.45;">
+                    Pay <strong>₹7</strong> using the payment QR below to get a <strong>separate 21-day key</strong> (<code>SUB21-XXXXXX</code>). Your payment is verified manually by the Admin.
+                  </div>
+                  ${ui.subQrUrl ? `
+                    <div style="text-align:center;padding:10px;border-radius:10px;background:#fff;border:1px solid var(--border);">
+                      <img src="${esc(ui.subQrUrl)}" alt="₹7 payment QR code" style="width:180px;max-width:100%;height:auto;border-radius:6px;display:block;margin:0 auto;" />
+                      <div style="font-size:11px;color:#555;margin-top:6px;">Scan with GPay / PhonePe / Paytm &amp; pay <strong>₹7</strong></div>
+                    </div>
+                  ` : `
+                    <div style="padding:10px;border-radius:10px;background:var(--surface);border:1px dashed var(--border);font-size:11.5px;color:var(--ink-muted);text-align:center;">
+                      ${ui.subQrLoaded ? 'Payment QR is being updated by the Admin. You can still submit your request below.' : 'Loading payment QR…'}
+                    </div>
+                  `}
+                  ${ui.subSuccessMsg ? `
+                    <div id="sub21-success" style="padding:10px 12px;border-radius:10px;background:var(--sage-soft);border:1px solid var(--sage);color:var(--ink);font-size:12px;line-height:1.45;">
+                      <div style="font-weight:600;color:var(--sage);margin-bottom:3px;">✓ Submitted for verification!</div>
+                      <div>${esc(ui.subSuccessMsg)}</div>
+                      <button type="button" class="btn btn-soft btn-xs" id="sub21-another" style="margin-top:7px;">Submit another payment</button>
+                    </div>
+                  ` : `
+                    <form id="sub21-pay-form" style="display:flex;flex-direction:column;gap:7px;">
+                      <input id="sub-email-input" class="input" type="email" autocomplete="email" placeholder="Your email ID" value="${esc(ui.subEmailInput)}" required style="font-size:13px;padding:8px 10px;" />
+                      <input id="sub-wa-input" class="input mono" type="tel" autocomplete="tel" placeholder="WhatsApp number (+91…)" value="${esc(ui.subWaInput)}" required style="font-size:13px;padding:8px 10px;" />
+                      <input id="sub-utr-input" class="input mono" type="text" autocomplete="off" placeholder="UTR / Transaction Reference ID" value="${esc(ui.subUtrInput)}" required style="font-size:13px;padding:8px 10px;" />
+                      ${ui.subError ? `<div class="porch-error" style="margin:0;">${esc(ui.subError)}</div>` : ''}
+                      <button type="submit" class="btn btn-primary btn-sm" id="sub21-submit" style="width:100%;" ${ui.subSubmitting ? 'disabled' : ''}>
+                        ${ui.subSubmitting ? 'Submitting…' : 'Submit ₹7 payment for 21-day key'}
+                      </button>
+                    </form>
+                  `}
+                  <div style="border-top:1px dashed var(--border);padding-top:8px;display:flex;flex-direction:column;gap:6px;">
+                    <div style="font-size:11.5px;font-weight:500;color:var(--ink-soft);">Already paid? Check your 21-day key:</div>
+                    <form id="sub21-status-form" style="display:flex;flex-direction:column;gap:6px;">
+                      <input id="sub-st-email" class="input" type="email" placeholder="Email used for payment" value="${esc(ui.subStatusEmail)}" required style="font-size:12.5px;padding:7px 9px;" />
+                      <div style="display:flex;gap:6px;">
+                        <input id="sub-st-utr" class="input mono" type="text" placeholder="UTR / Ref ID" value="${esc(ui.subStatusUtr)}" required style="font-size:12.5px;padding:7px 9px;flex:1;min-width:0;" />
+                        <button type="submit" class="btn btn-soft btn-xs" ${ui.subStatusChecking ? 'disabled' : ''}>${ui.subStatusChecking ? '…' : 'Check'}</button>
+                      </div>
+                    </form>
+                    ${ui.subStatusError ? `<div style="font-size:11.5px;color:var(--danger);">${esc(ui.subStatusError)}</div>` : ''}
+                    ${ui.subStatusResult ? `
+                      <div style="padding:8px 10px;border-radius:8px;background:var(--surface);border:1px solid var(--border);font-size:12px;">
+                        ${ui.subStatusResult.status === 'verified' && ui.subStatusResult.issuedCode ? `
+                          <div style="color:var(--sage);font-weight:600;margin-bottom:4px;">✓ Verified! Your 21-day key:</div>
+                          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                            <span class="mono" style="font-size:14px;font-weight:600;color:var(--accent);">${esc(ui.subStatusResult.issuedCode)}</span>
+                            <div style="display:flex;gap:5px;">
+                              <button type="button" class="btn btn-soft btn-xs" id="sub-st-copy">${ICON.copy} Copy</button>
+                              <button type="button" class="btn btn-primary btn-xs" id="sub-st-use">Use key</button>
+                            </div>
+                          </div>
+                        ` : ui.subStatusResult.status === 'rejected'
+                          ? `<span style="color:var(--danger);">Payment rejected — please verify your UTR or contact Admin.</span>`
+                          : `<span style="color:var(--ink-soft);">Status: <strong>Pending verification</strong> — check back soon after Admin confirms ₹7.</span>`}
+                      </div>
+                    ` : ''}
+                  </div>
+                </div>
+              ` : ''}
+            </div>
+
+            <div style="border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--paper);">
               <button type="button" id="toggle-perm-panel" style="width:100%;display:flex;align-items:center;justify-content:space-between;padding:10px 12px;background:transparent;border:0;color:var(--ink);cursor:pointer;font-size:13.5px;font-weight:500;">
                 <span>Request code · Full subscription</span>
                 <span style="display:inline-flex;align-items:center;gap:6px;">
@@ -6510,10 +6772,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
           </button>
           ${isAdmin ? (() => {
             const pendReqs = (ui.adminCodeRequests || []).filter((r) => r && r.status === 'pending').length;
+            const pendPays = (ui.adminPayments || []).filter((p) => p && p.status === 'pending').length;
+            const totalBadge = pendReqs + pendPays;
             return `
-            <button type="button" class="rail-btn ${ui.view === 'keys' ? 'is-active' : ''}" data-nav="keys" title="Keeper Studio — Invite Codes & Requests" aria-label="Keeper Studio">
+            <button type="button" class="rail-btn ${ui.view === 'keys' ? 'is-active' : ''}" data-nav="keys" title="Keeper Studio — Customers, Income & Requests" aria-label="Keeper Studio">
               ${ICON.key}
-              ${pendReqs > 0 ? `<span class="rail-badge">${pendReqs > 99 ? '99+' : pendReqs}</span>` : ''}
+              ${totalBadge > 0 ? `<span class="rail-badge">${totalBadge > 99 ? '99+' : totalBadge}</span>` : ''}
             </button>`;
           })() : ''}
         </div>
@@ -7248,6 +7512,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     const membersCount = st.users.length;
     const codeReqs = Array.isArray(ui.adminCodeRequests) ? ui.adminCodeRequests : [];
     const pendingReqsCount = codeReqs.filter((r) => r && r.status === 'pending').length;
+    const incSum = ui.adminIncomeSummary || { totalVerified: 0, totalPending: 0, verifiedCount: 0, pendingCount: 0, rejectedCount: 0 };
+    const payments = Array.isArray(ui.adminPayments) ? ui.adminPayments : [];
+    const incCfg = ui.adminIncomeConfig || { hasQr: false, qrDataUrl: '', privatePayoutUpi: '' };
+    const verifiedCustomers = st.users.filter((u) => {
+      if (!u || u.role === 'admin' || u.isDemo) return false;
+      return Boolean(st.inviteCodes.find((c) => c.claimedByUserId === u.id) || u.plan === 'sub21');
+    });
 
     return `
       <main class="wide-page">
@@ -7262,11 +7533,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
           </div>
 
           <div class="stats-strip">
-            <div class="stat-tile"><div class="stat-num">${totalCodes}</div><div class="stat-label">Total keys issued</div></div>
-            <div class="stat-tile"><div class="stat-num">${activeCodes}</div><div class="stat-label">Active keys</div></div>
-            <div class="stat-tile"><div class="stat-num">${unclaimed}</div><div class="stat-label">Ready to give out</div></div>
-            <div class="stat-tile"><div class="stat-num">${membersCount}</div><div class="stat-label">Members inside</div></div>
+            <div class="stat-tile"><div class="stat-num">₹${Number(incSum.totalVerified || 0)}</div><div class="stat-label">Verified Income</div></div>
+            <div class="stat-tile"><div class="stat-num">${verifiedCustomers.length}</div><div class="stat-label">Verified customers</div></div>
+            <div class="stat-tile"><div class="stat-num">${incSum.pendingCount || 0}</div><div class="stat-label">Pending ₹7 payments</div></div>
             <div class="stat-tile"><div class="stat-num">${pendingReqsCount}</div><div class="stat-label">Pending code requests</div></div>
+            <div class="stat-tile"><div class="stat-num">${activeCodes}</div><div class="stat-label">Active keys</div></div>
           </div>
 
           <div class="panel-card">
@@ -7294,6 +7565,121 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
               </div>
               <button type="submit" class="btn btn-primary" style="height:41px;">${ICON.key} Mint key</button>
             </form>
+          </div>
+
+          <div class="panel-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px;">
+              <div>
+                <div class="section-kicker" style="margin:0;">Income · ₹7 (21-Day Pass)</div>
+                <div style="font-size:12px;color:var(--ink-muted);margin-top:3px;">Keeper-only ledger. Payments go straight to your bank via your QR — your UPI ID is <strong>never</strong> shown as text in the app.</div>
+              </div>
+              <button type="button" class="btn btn-soft btn-xs" id="refresh-income-btn" ${ui.adminIncomeLoading ? 'disabled' : ''}>${ui.adminIncomeLoading ? 'Loading…' : 'Refresh'}</button>
+            </div>
+            ${ui.adminIncomeError ? `<div class="porch-error" style="margin:0 0 10px;">${esc(ui.adminIncomeError)}</div>` : ''}
+            <div class="stats-strip" style="margin-bottom:14px;">
+              <div class="stat-tile"><div class="stat-num" style="color:var(--sage);">₹${Number(incSum.totalVerified || 0)}</div><div class="stat-label">Total Verified Income</div></div>
+              <div class="stat-tile"><div class="stat-num">${Number(incSum.verifiedCount || 0)}</div><div class="stat-label">21-Day passes issued</div></div>
+              <div class="stat-tile"><div class="stat-num">₹${Number(incSum.totalPending || 0)}</div><div class="stat-label">Pending verification</div></div>
+              <div class="stat-tile"><div class="stat-num">${Number(incSum.rejectedCount || 0)}</div><div class="stat-label">Rejected</div></div>
+            </div>
+
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:16px;padding:12px;border-radius:12px;background:var(--surface);border:1px solid var(--border);">
+              <div style="display:flex;flex-direction:column;gap:8px;">
+                <div style="font-size:12.5px;font-weight:600;color:var(--ink);">Payment QR Code (shown to buyers)</div>
+                <div style="font-size:11.5px;color:var(--ink-muted);line-height:1.45;">Upload your payment QR screenshot. Only the image is shown — zero UPI ID text in our website or API. <em>(Note: UPI apps like GPay/PhonePe still display receiver name on their final pay screen per NPCI rules.)</em></div>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                  <label class="btn btn-soft btn-xs" style="cursor:pointer;">
+                    Upload QR image
+                    <input type="file" id="income-qr-input" accept="image/png,image/jpeg,image/webp" style="display:none;" />
+                  </label>
+                  ${incCfg.hasQr ? `<button type="button" class="btn btn-danger btn-xs" id="income-qr-clear">Remove QR</button>` : ''}
+                </div>
+                ${incCfg.hasQr && incCfg.qrDataUrl ? `<img src="${esc(incCfg.qrDataUrl)}" alt="Current payment QR" style="width:120px;height:auto;border-radius:8px;border:1px solid var(--border);background:#fff;padding:4px;" />` : `<div style="font-size:11.5px;color:var(--ink-muted);">No QR uploaded yet.</div>`}
+              </div>
+              <form id="income-upi-form" style="display:flex;flex-direction:column;gap:8px;">
+                <div style="font-size:12.5px;font-weight:600;color:var(--ink);">Private Payout UPI ID (Keeper only)</div>
+                <div style="font-size:11.5px;color:var(--ink-muted);line-height:1.45;">Saved strictly for your own Keeper record. <strong>Never</strong> sent to any user or public endpoint. Money lands directly in this bank/UPI when users scan your QR.</div>
+                <input id="income-upi-input" class="input mono" type="text" placeholder="yourname@okaxis" value="${esc(ui.adminUpiDraft || incCfg.privatePayoutUpi || '')}" style="font-size:13px;" />
+                <button type="submit" class="btn btn-primary btn-xs" style="align-self:flex-start;">Save private UPI record</button>
+              </form>
+            </div>
+
+            <div class="codes-list">
+              ${payments.map((p) => {
+                const digits = String(p.whatsapp || '').replace(/\D/g, '');
+                const bCls = p.status === 'verified' ? 'badge-sage' : (p.status === 'rejected' ? 'badge-danger' : 'badge-amber');
+                const bTxt = p.status === 'verified' ? 'Verified · +₹7' : (p.status === 'rejected' ? 'Rejected' : 'Pending · ₹7');
+                const when = p.createdAt ? new Date(p.createdAt).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+                const waMsg = p.issuedCode ? `Hi! Your ₹7 payment for Herttyyynote is verified. Your separate 21-day key is: ${p.issuedCode} — Open https://herttyyynote.github.io/app.html, tap "Invite code", and enter it.` : '';
+                return `
+                  <div class="code-row" style="align-items:flex-start;">
+                    <div style="min-width:0;">
+                      <div class="code-info-title" style="gap:6px;flex-wrap:wrap;">
+                        <span class="badge ${bCls}">${bTxt}</span>
+                        <span class="mono" style="font-size:11.5px;font-weight:600;color:var(--ink);">UTR: ${esc(p.utr)}</span>
+                      </div>
+                      <div class="code-info-sub" style="margin-top:5px;display:flex;flex-direction:column;gap:2px;">
+                        <div><strong>Email:</strong> <span class="mono">${esc(p.email)}</span></div>
+                        <div><strong>WhatsApp:</strong> <span class="mono">${esc(p.whatsapp)}</span></div>
+                        ${p.issuedCode ? `<div><strong>21-Day Key:</strong> <span class="mono" style="color:var(--accent);font-weight:600;">${esc(p.issuedCode)}</span></div>` : ''}
+                        ${when ? `<div style="font-size:11px;color:var(--ink-muted);">Submitted ${esc(when)}</div>` : ''}
+                      </div>
+                    </div>
+                    <div class="code-actions" style="flex-wrap:wrap;">
+                      ${p.status === 'pending' ? `<button type="button" class="btn btn-primary btn-xs" data-pay-action="verify" data-pay-id="${esc(p.id)}">Verify &amp; Issue 21-Day Key</button>` : ''}
+                      ${p.status === 'pending' ? `<button type="button" class="btn btn-soft btn-xs" data-pay-action="reject" data-pay-id="${esc(p.id)}">Reject</button>` : ''}
+                      ${p.issuedCode ? `<button type="button" class="btn btn-soft btn-xs" data-copy-str="${esc(p.issuedCode)}">${ICON.copy} Key</button>` : ''}
+                      ${p.issuedCode && digits.length >= 7 ? `<a class="btn btn-soft btn-xs" href="https://wa.me/${esc(digits)}?text=${encodeURIComponent(waMsg)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">Send on WhatsApp</a>` : ''}
+                      <button type="button" class="btn btn-danger btn-xs" data-pay-action="delete" data-pay-id="${esc(p.id)}">${ICON.trash} Delete</button>
+                    </div>
+                  </div>
+                `;
+              }).join('') || `<div style="font-size:13.5px;color:var(--ink-muted);padding:12px;">${ui.adminIncomeLoading ? 'Loading payments…' : 'No ₹7 · 21-Day Pass payments submitted yet.'}</div>`}
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px;">
+              <div>
+                <div class="section-kicker" style="margin:0;">Verified customers (${verifiedCustomers.length})</div>
+                <div style="font-size:12px;color:var(--ink-muted);margin-top:3px;">Users who hold an active subscription pass or a claimed invite code issued by you.</div>
+              </div>
+            </div>
+            <div class="codes-list">
+              ${verifiedCustomers.map((u) => {
+                const claimedKey = st.inviteCodes.find((c) => c.claimedByUserId === u.id);
+                const isSub21 = u.plan === 'sub21' || claimedKey?.plan === 'sub21';
+                const expMs = Number(u.subscriptionExpiresAt || claimedKey?.subscriptionExpiresAt || 0);
+                const expired = isSub21 && expMs > 0 && Date.now() >= expMs;
+                return `
+                  <div class="code-row">
+                    <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+                      ${Stamps.renderAvatar(u, 'sm')}
+                      <div style="min-width:0;">
+                        <div class="serif" style="font-size:15.5px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(u.name)}</div>
+                        <div class="mono" style="font-size:11px;color:var(--ink-muted);">${u.handle ? `@${esc(u.handle)} · ` : ''}${esc(u.friendCode)}</div>
+                      </div>
+                    </div>
+                    <div>
+                      <div class="code-info-title" style="gap:6px;flex-wrap:wrap;">
+                        ${isSub21
+                          ? `<span class="badge ${expired ? 'badge-danger' : 'badge-amber'}">₹7 · 21-Day Pass${expMs > 0 ? ` · ${formatDemoRemaining(expMs)}` : ''}</span>`
+                          : `<span class="badge badge-sage">Verified · Invite</span>`}
+                        ${isOnline(u.id) ? `<span class="badge badge-sage">Here now</span>` : `<span class="badge badge-neutral">${formatLastSeen(u.lastSeen)}</span>`}
+                      </div>
+                      <div class="code-info-sub">
+                        ${claimedKey ? `Code: <span class="mono">${esc(claimedKey.code)}</span>` : 'Verified member'}
+                      </div>
+                    </div>
+                    <div class="code-actions" style="flex-wrap:wrap;">
+                      <button type="button" class="btn btn-soft btn-xs" data-extend-sub="${esc(u.id)}">+21 days</button>
+                      <button type="button" class="btn btn-soft btn-xs" data-dm-user="${u.id}">Message</button>
+                      <button type="button" class="btn btn-danger btn-xs" data-delete-user="${u.id}">${ICON.trash} Delete</button>
+                    </div>
+                  </div>
+                `;
+              }).join('') || `<div style="font-size:13.5px;color:var(--ink-muted);padding:12px;">No verified customers yet — users appear here as soon as they join with an invite code or a ₹7 · 21-Day Pass key.</div>`}
+            </div>
           </div>
 
           <div class="panel-card">
@@ -7690,16 +8076,18 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
           ${Stamps.renderAvatar(me, 'md')}
           <div style="min-width:0;">
             <div class="serif" style="font-size:16px;font-weight:500;">${esc(me.name)}</div>
-            <div class="mono" style="font-size:11px;color:var(--ink-muted);">${me.role === 'admin' ? `${esc(me.friendCode)} · Keeper` : (me.isDemo ? `Demo · ${formatDemoRemaining(me.demoExpiresAt)}` : (me.handle ? `@${esc(me.handle)}` : 'Member'))}</div>
+            <div class="mono" style="font-size:11px;color:var(--ink-muted);">${me.role === 'admin' ? `${esc(me.friendCode)} · Keeper` : (me.isDemo ? `Demo · ${formatDemoRemaining(me.demoExpiresAt)}` : (me.plan === 'sub21' && me.subscriptionExpiresAt ? `21-Day Pass · ${formatDemoRemaining(me.subscriptionExpiresAt)}` : (me.handle ? `@${esc(me.handle)}` : 'Member')))}</div>
           </div>
         </div>
         ${me.isDemo ? `<div style="margin-bottom:10px;padding:7px 10px;border-radius:8px;background:var(--accent-soft);font-size:11.5px;color:var(--ink-soft);">Temporary 7-day demo · <strong>${formatDemoRemaining(me.demoExpiresAt)}</strong></div>` : ''}
+        ${!me.isDemo && me.plan === 'sub21' && me.subscriptionExpiresAt ? `<div style="margin-bottom:10px;padding:7px 10px;border-radius:8px;background:var(--sage-soft);font-size:11.5px;color:var(--ink-soft);">₹7 · 21-Day Pass · <strong>${formatDemoRemaining(me.subscriptionExpiresAt)}</strong></div>` : ''}
         <div style="display:flex;flex-direction:column;gap:5px;">
           ${me.role === 'admin'
             ? `<button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-copy-str="${esc(me.friendCode)}">${ICON.copy} Copy my Friend Code</button>`
             : (me.handle ? `<button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-copy-str="@${esc(me.handle)}">${ICON.copy} Copy my username</button>` : '')}
           <button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-open-modal="edit-profile">${ICON.edit} Edit name, mood & stamp</button>
           <button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" id="quick-toggle-notif">${ICON.bellOff} Notifications: ${ui.prefs.desktopNotif && typeof Notification !== 'undefined' && Notification.permission === 'granted' ? 'On' : 'Off'}</button>
+          ${me.role !== 'admin' ? `<button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-open-modal="buy-sub21">${ICON.key} ₹7 · 21-Day Pass</button>` : ''}
           ${me.role !== 'admin' ? `<button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-open-modal="request-code">${ICON.key} Request full access code</button>` : ''}
           ${me.role === 'admin' ? `<button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-nav="keys">${ICON.key} Open Keeper Studio</button>` : ''}
           <button type="button" class="btn btn-danger btn-sm" style="justify-content:flex-start;margin-top:4px;" id="sign-out-btn">${ICON.logout} Step out (sign out)</button>
@@ -7853,7 +8241,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       ui.view = btn.dataset.nav;
       ui.popover = null;
       render();
-      if (btn.dataset.nav === 'keys' && currentUser()?.role === 'admin') loadAdminCodeRequests();
+      if (btn.dataset.nav === 'keys' && currentUser()?.role === 'admin') {
+        loadAdminCodeRequests();
+        loadAdminIncome();
+      }
     }));
     document.getElementById('sign-out-btn')?.addEventListener('click', () => {
       Store.logoutKeeper();
@@ -7864,6 +8255,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       ui.adminCodeReqsLoaded = false;
       ui.adminCodeReqsError = '';
       ui.adminCodeReqsLoading = false;
+      ui.adminPayments = [];
+      ui.adminIncomeSummary = { totalVerified: 0, totalPending: 0, verifiedCount: 0, pendingCount: 0, rejectedCount: 0, currency: 'INR' };
+      ui.adminIncomeConfig = { hasQr: false, qrDataUrl: '', privatePayoutUpi: '' };
+      ui.adminIncomeError = '';
+      ui.adminIncomeLoading = false;
+      ui.adminUpiDraft = '';
       ui.peopleSearch = '';
       ui.peopleSearchResult = null;
       ui.peopleSearchMatches = [];
@@ -8027,6 +8424,115 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
         showToast(`Opened "${title}"`);
         render();
       });
+      return;
+    }
+
+    if (type === 'buy-sub21' && me) {
+      let formErr = '';
+      let submittedMsg = '';
+      let stErr = '';
+      let stRes = null;
+      if (!ui.subQrLoaded) loadSubQr().then(() => { if (ui.modal?.type === 'buy-sub21') renderSubModal(); });
+      const renderSubModal = () => {
+        layer.innerHTML = `
+          <div class="modal-backdrop" id="modal-backdrop">
+            <div class="modal-card" style="max-height:90vh;overflow-y:auto;">
+              <div class="modal-head">
+                <h3 class="modal-title">₹7 · 21-Day Pass</h3>
+                <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Close">${ICON.close}</button>
+              </div>
+              <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+                <p style="font-size:13px;color:var(--ink-soft);margin:0;line-height:1.5;">
+                  Scan the payment QR below and pay <strong>₹7</strong> to get a <strong>separate 21-day key</strong>. Zero UPI ID text is displayed in our app.
+                </p>
+                ${ui.subQrUrl ? `
+                  <div style="text-align:center;padding:12px;border-radius:12px;background:#fff;border:1px solid var(--border);">
+                    <img src="${esc(ui.subQrUrl)}" alt="₹7 payment QR" style="width:200px;max-width:100%;height:auto;border-radius:8px;display:block;margin:0 auto;" />
+                    <div style="font-size:11.5px;color:#555;margin-top:6px;">Pay <strong>₹7</strong> via GPay / PhonePe / Paytm</div>
+                  </div>
+                ` : `
+                  <div style="padding:12px;border-radius:10px;background:var(--surface);border:1px dashed var(--border);font-size:12px;color:var(--ink-muted);text-align:center;">
+                    ${ui.subQrLoaded ? 'Payment QR is being updated by the Admin. Try again shortly or use Request code.' : 'Loading payment QR…'}
+                  </div>
+                `}
+                ${submittedMsg ? `
+                  <div style="padding:12px;border-radius:12px;background:var(--sage-soft);border:1px solid var(--sage);font-size:13px;line-height:1.5;">
+                    <div style="font-weight:600;color:var(--sage);margin-bottom:4px;">✓ Submitted for verification!</div>
+                    <div>${esc(submittedMsg)}</div>
+                  </div>
+                ` : `
+                  <form id="m-sub21-form" style="display:flex;flex-direction:column;gap:8px;">
+                    <input id="ms-email" class="input" type="email" placeholder="Your email ID" value="${esc(ui.subEmailInput)}" required />
+                    <input id="ms-wa" class="input mono" type="tel" placeholder="WhatsApp number (+91…)" value="${esc(ui.subWaInput)}" required />
+                    <input id="ms-utr" class="input mono" type="text" placeholder="UTR / Transaction Reference ID" value="${esc(ui.subUtrInput)}" required />
+                    ${formErr ? `<div class="porch-error" style="margin:0;">${esc(formErr)}</div>` : ''}
+                    <button type="submit" class="btn btn-primary btn-sm" id="ms-submit-btn">Submit ₹7 payment</button>
+                  </form>
+                `}
+                <div style="border-top:1px dashed var(--border);padding-top:10px;display:flex;flex-direction:column;gap:7px;">
+                  <div style="font-size:12px;font-weight:500;color:var(--ink-soft);">Check your verified 21-day key:</div>
+                  <form id="m-sub21-st-form" style="display:flex;flex-direction:column;gap:6px;">
+                    <input id="ms-st-email" class="input" type="email" placeholder="Email used" value="${esc(ui.subStatusEmail)}" required />
+                    <div style="display:flex;gap:6px;">
+                      <input id="ms-st-utr" class="input mono" type="text" placeholder="UTR / Ref ID" value="${esc(ui.subStatusUtr)}" required style="flex:1;min-width:0;" />
+                      <button type="submit" class="btn btn-soft btn-xs">Check</button>
+                    </div>
+                  </form>
+                  ${stErr ? `<div style="font-size:12px;color:var(--danger);">${esc(stErr)}</div>` : ''}
+                  ${stRes ? `
+                    <div style="padding:10px;border-radius:10px;background:var(--surface);border:1px solid var(--border);font-size:12.5px;">
+                      ${stRes.status === 'verified' && stRes.issuedCode ? `
+                        <div style="color:var(--sage);font-weight:600;margin-bottom:4px;">✓ Verified! Your 21-day key:</div>
+                        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                          <span class="mono" style="font-size:14.5px;font-weight:600;color:var(--accent);">${esc(stRes.issuedCode)}</span>
+                          <button type="button" class="btn btn-soft btn-xs" id="ms-copy-key">${ICON.copy} Copy</button>
+                        </div>
+                      ` : stRes.status === 'rejected' ? `<span style="color:var(--danger);">Payment rejected — check UTR or contact Admin.</span>` : `<span>Status: <strong>Pending verification</strong></span>`}
+                    </div>
+                  ` : ''}
+                </div>
+              </div>
+              <div class="modal-foot">
+                <button type="button" class="btn btn-soft" id="modal-cancel-btn">Close</button>
+              </div>
+            </div>
+          </div>
+        `;
+        document.getElementById('modal-backdrop')?.addEventListener('click', (e) => { if (e.target.id === 'modal-backdrop') closeModal(); });
+        document.getElementById('modal-close-btn')?.addEventListener('click', closeModal);
+        document.getElementById('modal-cancel-btn')?.addEventListener('click', closeModal);
+        document.getElementById('ms-email')?.addEventListener('input', (e) => { ui.subEmailInput = e.target.value; });
+        document.getElementById('ms-wa')?.addEventListener('input', (e) => { ui.subWaInput = e.target.value; });
+        document.getElementById('ms-utr')?.addEventListener('input', (e) => { ui.subUtrInput = e.target.value.toUpperCase(); });
+        document.getElementById('ms-st-email')?.addEventListener('input', (e) => { ui.subStatusEmail = e.target.value; });
+        document.getElementById('ms-st-utr')?.addEventListener('input', (e) => { ui.subStatusUtr = e.target.value.toUpperCase(); });
+        document.getElementById('ms-copy-key')?.addEventListener('click', () => copyText(stRes.issuedCode, `Copied ${stRes.issuedCode}`));
+        document.getElementById('m-sub21-form')?.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const email = (document.getElementById('ms-email')?.value || '').trim();
+          const whatsapp = (document.getElementById('ms-wa')?.value || '').trim();
+          const utr = (document.getElementById('ms-utr')?.value || '').trim();
+          const btn = document.getElementById('ms-submit-btn');
+          if (btn) { btn.disabled = true; btn.textContent = 'Submitting…'; }
+          const res = await Store.submitSubPayment({ email, whatsapp, utr, userId: me.id, handle: me.handle || '', name: me.name || '' });
+          if (!res.ok) { formErr = res.error || 'Could not submit payment.'; renderSubModal(); return; }
+          formErr = '';
+          ui.subStatusEmail = email;
+          ui.subStatusUtr = utr.toUpperCase();
+          submittedMsg = res.message || 'Payment submitted! Check back after Admin verifies ₹7.';
+          showToast('₹7 payment submitted for verification');
+          renderSubModal();
+        });
+        document.getElementById('m-sub21-st-form')?.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const email = (document.getElementById('ms-st-email')?.value || '').trim();
+          const utr = (document.getElementById('ms-st-utr')?.value || '').trim();
+          const res = await Store.checkSubPaymentStatus({ email, utr });
+          if (!res.ok) { stErr = res.error || 'Not found.'; stRes = null; renderSubModal(); return; }
+          stErr = ''; stRes = res; renderSubModal();
+        });
+      };
+      renderSubModal();
       return;
     }
 
@@ -8370,7 +8876,73 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     document.getElementById('toggle-get-keys')?.addEventListener('click', () => {
       ui.getKeysOpen = !ui.getKeysOpen;
       render();
-      if (ui.getKeysOpen) smoothReveal('#toggle-perm-panel');
+      if (ui.getKeysOpen) {
+        if (!ui.subQrLoaded) loadSubQr();
+        smoothReveal('#toggle-perm-panel');
+      }
+    });
+    document.getElementById('toggle-sub21-panel')?.addEventListener('click', () => {
+      ui.toggleSub21Open = !ui.toggleSub21Open;
+      render();
+      if (ui.toggleSub21Open) {
+        if (!ui.subQrLoaded) loadSubQr();
+        smoothReveal('#toggle-sub21-panel');
+      }
+    });
+    document.getElementById('sub-email-input')?.addEventListener('input', (e) => { ui.subEmailInput = e.target.value; });
+    document.getElementById('sub-wa-input')?.addEventListener('input', (e) => { ui.subWaInput = e.target.value; });
+    document.getElementById('sub-utr-input')?.addEventListener('input', (e) => { ui.subUtrInput = e.target.value.toUpperCase(); });
+    document.getElementById('sub-st-email')?.addEventListener('input', (e) => { ui.subStatusEmail = e.target.value; });
+    document.getElementById('sub-st-utr')?.addEventListener('input', (e) => { ui.subStatusUtr = e.target.value.toUpperCase(); });
+    document.getElementById('sub21-another')?.addEventListener('click', () => {
+      ui.subSuccessMsg = ''; ui.subError = ''; ui.subUtrInput = ''; render();
+    });
+    document.getElementById('sub21-pay-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (ui.subSubmitting) return;
+      const email = (document.getElementById('sub-email-input')?.value || '').trim();
+      const whatsapp = (document.getElementById('sub-wa-input')?.value || '').trim();
+      const utr = (document.getElementById('sub-utr-input')?.value || '').trim();
+      ui.subEmailInput = email; ui.subWaInput = whatsapp; ui.subUtrInput = utr;
+      ui.subSubmitting = true; ui.subError = ''; render();
+      const res = await Store.submitSubPayment({ email, whatsapp, utr });
+      ui.subSubmitting = false;
+      if (!res.ok) { ui.subError = res.error || 'Could not submit payment.'; render(); return; }
+      ui.subError = '';
+      ui.subStatusEmail = email;
+      ui.subStatusUtr = utr.toUpperCase();
+      ui.subSuccessMsg = res.message || 'Payment submitted! Once verified, your 21-day key will appear below.';
+      if (res.issuedCode) {
+        ui.subStatusResult = { ok: true, status: 'verified', issuedCode: res.issuedCode };
+      }
+      showToast('₹7 payment submitted for verification');
+      render();
+      smoothReveal('#sub21-success');
+    });
+    document.getElementById('sub21-status-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const email = (document.getElementById('sub-st-email')?.value || '').trim();
+      const utr = (document.getElementById('sub-st-utr')?.value || '').trim();
+      ui.subStatusEmail = email; ui.subStatusUtr = utr;
+      ui.subStatusChecking = true; ui.subStatusError = ''; render();
+      const res = await Store.checkSubPaymentStatus({ email, utr });
+      ui.subStatusChecking = false;
+      if (!res.ok) { ui.subStatusError = res.error || 'Payment not found.'; ui.subStatusResult = null; render(); return; }
+      ui.subStatusError = ''; ui.subStatusResult = res; render();
+    });
+    document.getElementById('sub-st-copy')?.addEventListener('click', () => {
+      const k = ui.subStatusResult?.issuedCode;
+      if (k) copyText(k, `Copied ${k}`);
+    });
+    document.getElementById('sub-st-use')?.addEventListener('click', () => {
+      const k = ui.subStatusResult?.issuedCode;
+      if (!k) return;
+      ui.loginCodeInput = k;
+      ui.loginMode = 'invite';
+      ui.getKeysOpen = false;
+      ui.loginError = '';
+      render();
+      attemptCodeLogin(k);
     });
     document.getElementById('toggle-demo-panel')?.addEventListener('click', () => {
       ui.toggleDemoKeyOpen = !ui.toggleDemoKeyOpen;
@@ -8537,6 +9109,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       showToast(`Welcome back, ${res.user.name}`);
       render();
       loadAdminCodeRequests(false);
+      loadAdminIncome(false);
     });
 
     const codeInp = document.getElementById('code-input');
@@ -8746,7 +9319,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
         ui.view = btn.dataset.nav;
         ui.mobileChatOpen = false;
         render();
-        if (btn.dataset.nav === 'keys' && me.role === 'admin') loadAdminCodeRequests();
+        if (btn.dataset.nav === 'keys' && me.role === 'admin') {
+          loadAdminCodeRequests();
+          loadAdminIncome();
+        }
       });
     });
 
@@ -9325,6 +9901,69 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     });
 
     // Keeper Studio events
+    document.getElementById('refresh-income-btn')?.addEventListener('click', () => loadAdminIncome(false));
+    document.getElementById('income-upi-input')?.addEventListener('input', (e) => { ui.adminUpiDraft = e.target.value; });
+    document.getElementById('income-upi-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const val = (document.getElementById('income-upi-input')?.value || '').trim();
+      const res = await Store.updateAdminIncomeConfig({ privatePayoutUpi: val });
+      if (!res.ok) { showToast(res.error || 'Could not save UPI record'); return; }
+      ui.adminIncomeConfig = res.config || ui.adminIncomeConfig;
+      ui.adminUpiDraft = '';
+      showToast('Private UPI record saved (Keeper only)');
+      render();
+    });
+    document.getElementById('income-qr-clear')?.addEventListener('click', async () => {
+      const res = await Store.updateAdminIncomeConfig({ qrDataUrl: '' });
+      if (!res.ok) { showToast(res.error || 'Could not remove QR'); return; }
+      ui.adminIncomeConfig = res.config || ui.adminIncomeConfig;
+      ui.subQrUrl = ''; ui.subQrLoaded = true;
+      showToast('Payment QR removed');
+      render();
+    });
+    document.getElementById('income-qr-input')?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const dataUrl = await compressQrFile(file);
+        const res = await Store.updateAdminIncomeConfig({ qrDataUrl: dataUrl });
+        if (!res.ok) { showToast(res.error || 'Could not upload QR'); return; }
+        ui.adminIncomeConfig = res.config || ui.adminIncomeConfig;
+        ui.subQrUrl = res.config?.qrDataUrl || dataUrl;
+        ui.subQrLoaded = true;
+        showToast('Payment QR updated!');
+        render();
+      } catch (err) {
+        showToast(err?.message || 'Could not read image');
+      }
+      e.target.value = '';
+    });
+    document.querySelectorAll('[data-pay-action]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.payId;
+        const action = btn.dataset.payAction;
+        btn.disabled = true;
+        const res = await Store.updateAdminIncomePayment(id, action);
+        if (!res.ok) { showToast(res.error || 'Could not update payment'); btn.disabled = false; return; }
+        ui.adminPayments = res.payments || [];
+        if (res.summary) ui.adminIncomeSummary = res.summary;
+        if (action === 'verify' && res.issuedCode) {
+          showToast(`Verified! Issued 21-day key: ${res.issuedCode}`);
+        } else {
+          showToast(action === 'delete' ? 'Deleted payment record' : 'Payment rejected');
+        }
+        render();
+      });
+    });
+    document.querySelectorAll('[data-extend-sub]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const uid = btn.dataset.extendSub;
+        const res = await Store.extendCustomerSubscription(uid, 21);
+        if (!res.ok) { showToast(res.error || 'Could not extend pass'); return; }
+        showToast('Extended customer access by +21 days');
+        render();
+      });
+    });
     document.getElementById('refresh-code-reqs-btn')?.addEventListener('click', () => loadAdminCodeRequests(false));
     document.querySelectorAll('[data-req-status]').forEach((btn) => {
       btn.addEventListener('click', async () => {
@@ -9565,6 +10204,71 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     } catch {}
   }
 
+  async function loadSubQr() {
+    const res = await Store.fetchSubQr();
+    ui.subQrLoaded = true;
+    ui.subQrUrl = res.ok && res.hasQr ? res.qrDataUrl : '';
+    render();
+  }
+
+  function compressQrFile(file) {
+    return new Promise((resolve, reject) => {
+      if (!file || !/^image\/(png|jpeg|jpg|webp)$/i.test(file.type || '')) {
+        reject(new Error('Please select a PNG, JPG, or WebP image.'));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Could not read file.'));
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = () => reject(new Error('Invalid image file.'));
+        img.onload = () => {
+          const maxSide = 480;
+          const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+          const w = Math.max(1, Math.round(img.width * scale));
+          const h = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          let out = canvas.toDataURL('image/png');
+          if (out.length > 350000) out = canvas.toDataURL('image/jpeg', 0.85);
+          if (out.length > 460000) {
+            reject(new Error('Image is still too large after compression.'));
+            return;
+          }
+          resolve(out);
+        };
+        img.src = String(reader.result || '');
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function loadAdminIncome(silent = false) {
+    const me = currentUser();
+    if (!me || me.role !== 'admin') return;
+    if (!silent) {
+      ui.adminIncomeLoading = true;
+      ui.adminIncomeError = '';
+      if (ui.view === 'keys') render();
+    }
+    const res = await Store.fetchAdminIncome();
+    ui.adminIncomeLoading = false;
+    if (res.ok) {
+      ui.adminIncomeSummary = res.summary || ui.adminIncomeSummary;
+      ui.adminPayments = Array.isArray(res.payments) ? res.payments : [];
+      ui.adminIncomeConfig = res.config || ui.adminIncomeConfig;
+      ui.adminIncomeError = '';
+    } else if (!silent) {
+      ui.adminIncomeError = res.error || 'Could not load income data.';
+    }
+    if (currentUser()?.role === 'admin') render();
+  }
+
   async function loadAdminCodeRequests(silent = false) {
     const me = currentUser();
     if (!me || me.role !== 'admin') return;
@@ -9633,11 +10337,17 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       const me = currentUser();
       if (me) {
         Store.touchPresence(me.id);
-        if (me.role === 'admin') loadAdminCodeRequests(true);
+        if (me.role === 'admin') {
+          loadAdminCodeRequests(true);
+          loadAdminIncome(true);
+        }
       }
     }, 40000);
 
-    if (currentUser()?.role === 'admin') loadAdminCodeRequests(true);
+    if (currentUser()?.role === 'admin') {
+      loadAdminCodeRequests(true);
+      loadAdminIncome(true);
+    }
     render();
   }
 
