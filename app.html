@@ -2624,7 +2624,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   <div id="toast-layer" class="toast-layer" aria-live="polite" aria-atomic="true"></div>
 
   <script>
-// --- stamps.js ---
 /**
  * Hearthnote — Custom Cozy SVG Stamps, Botanical Art, Avatar Palette & Emoji Set
  * Pure inline SVG artwork — zero external asset dependencies.
@@ -2891,8 +2890,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   };
 })(window);
 
-
-// --- ambient.js ---
 /**
  * Hearthnote — Cozy Ambient Soundscape & Gentle Chimes (Web Audio API)
  * 100% client-side synthesized audio — zero external files required.
@@ -3181,8 +3178,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   };
 })(window);
 
-
-// --- media.js ---
 /**
  * Hearthnote — Media Helpers (Image Compression, File Reading & Voice Tape Capture)
  */
@@ -3370,8 +3365,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   };
 })(window);
 
-
-// --- crypto.js ---
 /**
  * Herttyyynote — Message Encryption Module (Web Crypto API · AES-256-GCM)
  *
@@ -3679,8 +3672,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   };
 })(window);
 
-
-// --- store.js ---
 /**
  * Hearthnote — Persistent State Store & Real-Time Sync Engine
  *
@@ -5515,6 +5506,136 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     return { ok: true, resumed: false, user, session, expiresAt };
   }
 
+  const LOCAL_CODE_REQS_KEY = 'herttyyynote_code_requests_v1';
+
+  function loadLocalCodeRequests() {
+    try {
+      const raw = localStorage.getItem(LOCAL_CODE_REQS_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch { return []; }
+  }
+
+  function saveLocalCodeRequests(list) {
+    try {
+      localStorage.setItem(LOCAL_CODE_REQS_KEY, JSON.stringify((list || []).slice(0, 500)));
+    } catch {}
+  }
+
+  async function submitCodeRequest({ email, whatsapp, userId = '', handle = '', name = '' }) {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanWa = String(whatsapp || '').trim();
+    const digits = cleanWa.replace(/\D/g, '');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      return { ok: false, error: 'Please enter a valid email address.' };
+    }
+    if (digits.length < 7 || digits.length > 15) {
+      return { ok: false, error: 'Please enter a valid WhatsApp number (7–15 digits).' };
+    }
+    try {
+      const res = await fetch(apiUrl('/api/code-requests'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, whatsapp: cleanWa, userId, handle, name }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        return {
+          ok: true,
+          requestId: data.requestId,
+          message: data.message || 'Your request has been accepted! Admin will contact you soon.',
+        };
+      }
+      if (res.status >= 400 && res.status < 500 && data.error) {
+        return { ok: false, error: data.error };
+      }
+    } catch {}
+    // Local offline fallback when relay unreachable
+    const now = Date.now();
+    const list = loadLocalCodeRequests();
+    const entry = {
+      id: 'req_' + now.toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+      email: cleanEmail,
+      whatsapp: cleanWa,
+      userId: String(userId || ''),
+      handle: normalizeHandle(handle || ''),
+      name: String(name || ''),
+      status: 'pending',
+      createdAt: now,
+      updatedAt: now,
+    };
+    list.unshift(entry);
+    saveLocalCodeRequests(list);
+    return {
+      ok: true,
+      requestId: entry.id,
+      offline: true,
+      message: 'Your request has been accepted! Admin will contact you soon.',
+    };
+  }
+
+  async function fetchAdminCodeRequests() {
+    const session = loadSession();
+    if (syncMode === 'relay' && session?.adminToken) {
+      try {
+        const res = await fetch(apiUrl('/api/admin-code-requests'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: session.adminToken }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok && Array.isArray(data.requests)) {
+          return { ok: true, requests: data.requests };
+        }
+        return { ok: false, error: data.error || 'Could not load requests.', requests: [] };
+      } catch {
+        return { ok: false, error: 'Network error while loading requests.', requests: [] };
+      }
+    }
+    if (session?.adminToken) {
+      // Try live backend directly even if init fell back
+      try {
+        const res = await fetch(apiUrl('/api/admin-code-requests'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: session.adminToken }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok && Array.isArray(data.requests)) {
+          return { ok: true, requests: data.requests };
+        }
+      } catch {}
+    }
+    return { ok: true, requests: loadLocalCodeRequests() };
+  }
+
+  async function updateAdminCodeRequest(id, { action = 'status', status = 'contacted' } = {}) {
+    const session = loadSession();
+    if (session?.adminToken) {
+      try {
+        const res = await fetch(apiUrl('/api/admin-code-requests/update'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: session.adminToken, id, action, status }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok && Array.isArray(data.requests)) {
+          return { ok: true, requests: data.requests };
+        }
+        if (res.status >= 400 && res.status < 500 && data.error) {
+          return { ok: false, error: data.error };
+        }
+      } catch {}
+    }
+    const list = loadLocalCodeRequests();
+    const idx = list.findIndex((r) => r && r.id === id);
+    if (idx === -1) return { ok: false, error: 'Request not found.' };
+    if (action === 'delete') list.splice(idx, 1);
+    else list[idx] = { ...list[idx], status, updatedAt: Date.now() };
+    saveLocalCodeRequests(list);
+    return { ok: true, requests: list };
+  }
+
   function resetToDemo() {
     const fresh = createSeedState();
     state = fresh;
@@ -5560,6 +5681,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     loginWithUserId,
     verifyInviteRelogin,
     adminDeleteUser,
+    submitCodeRequest,
+    fetchAdminCodeRequests,
+    updateAdminCodeRequest,
     mintInviteCodes,
     toggleInviteCode,
     unbindInviteCode,
@@ -5588,8 +5712,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   };
 })(window);
 
-
-// --- app.js ---
 /**
  * Hearthnote — Main Application Controller
  * Classic script (zero build step, works directly via file:// or node server.js)
@@ -5674,6 +5796,15 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     getKeysOpen: false,
     toggleDemoKeyOpen: true,
     togglePermanentOpen: true,
+    reqEmailInput: '',
+    reqWaInput: '',
+    reqSubmitting: false,
+    reqError: '',
+    reqSuccessMsg: '',
+    adminCodeRequests: [],
+    adminCodeReqsLoading: false,
+    adminCodeReqsError: '',
+    adminCodeReqsLoaded: false,
     adminIdInput: '',
     adminPwInput: '',
     adminShowPw: false,
@@ -6281,15 +6412,33 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 
             <div style="border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--paper);">
               <button type="button" id="toggle-perm-panel" style="width:100%;display:flex;align-items:center;justify-content:space-between;padding:10px 12px;background:transparent;border:0;color:var(--ink);cursor:pointer;font-size:13.5px;font-weight:500;">
-                <span>Permanent access</span>
+                <span>Request code · Full subscription</span>
                 <span style="display:inline-flex;align-items:center;gap:6px;">
-                  <span class="badge badge-amber" style="font-size:10.5px;">Coming soon</span>
+                  <span class="badge badge-sage" style="font-size:10.5px;">Apply</span>
                   <span style="font-size:10px;color:var(--ink-muted);">${ui.togglePermanentOpen ? '▲' : '▼'}</span>
                 </span>
               </button>
               ${ui.togglePermanentOpen ? `
-                <div style="padding:10px 12px 12px;font-size:12px;color:var(--ink-soft);line-height:1.45;border-top:1px solid var(--border);">
-                  <strong>Coming soon for permanent use</strong> — reserved for limited and unique users approved by the Admin.
+                <div style="padding:10px 12px 12px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:8px;">
+                  ${ui.reqSuccessMsg ? `
+                    <div id="code-req-success" style="padding:10px 12px;border-radius:10px;background:var(--sage-soft);border:1px solid var(--sage);color:var(--ink);font-size:12.5px;line-height:1.45;">
+                      <div style="font-weight:600;color:var(--sage);margin-bottom:3px;">✓ Request accepted!</div>
+                      <div>${esc(ui.reqSuccessMsg)}</div>
+                      <button type="button" class="btn btn-soft btn-xs" id="code-req-another" style="margin-top:8px;">Submit another request</button>
+                    </div>
+                  ` : `
+                    <div style="font-size:11.8px;color:var(--ink-soft);line-height:1.45;">
+                      Want permanent access? Enter your <strong>email ID</strong> and <strong>WhatsApp number</strong> — the Admin will review and contact you soon.
+                    </div>
+                    <form id="code-req-form" style="display:flex;flex-direction:column;gap:7px;">
+                      <input id="req-email-input" class="input" type="email" autocomplete="email" placeholder="Your email ID (e.g. you@gmail.com)" value="${esc(ui.reqEmailInput)}" required style="font-size:13px;padding:8px 10px;" />
+                      <input id="req-wa-input" class="input mono" type="tel" autocomplete="tel" placeholder="WhatsApp number (e.g. +91 9876543210)" value="${esc(ui.reqWaInput)}" required style="font-size:13px;padding:8px 10px;" />
+                      ${ui.reqError ? `<div class="porch-error" style="margin:0;">${esc(ui.reqError)}</div>` : ''}
+                      <button type="submit" class="btn btn-primary btn-sm" id="code-req-submit" style="width:100%;" ${ui.reqSubmitting ? 'disabled' : ''}>
+                        ${ui.reqSubmitting ? 'Submitting…' : 'Request full access code'}
+                      </button>
+                    </form>
+                  `}
                 </div>
               ` : ''}
             </div>
@@ -6359,11 +6508,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
           <button type="button" class="rail-btn ${ui.view === 'people' ? 'is-active' : ''}" data-nav="people" title="Find people by username" aria-label="Find people by username">
             ${ICON.users}
           </button>
-          ${isAdmin ? `
-            <button type="button" class="rail-btn ${ui.view === 'keys' ? 'is-active' : ''}" data-nav="keys" title="Keeper Studio — Invite Codes" aria-label="Keeper Studio">
+          ${isAdmin ? (() => {
+            const pendReqs = (ui.adminCodeRequests || []).filter((r) => r && r.status === 'pending').length;
+            return `
+            <button type="button" class="rail-btn ${ui.view === 'keys' ? 'is-active' : ''}" data-nav="keys" title="Keeper Studio — Invite Codes & Requests" aria-label="Keeper Studio">
               ${ICON.key}
-            </button>
-          ` : ''}
+              ${pendReqs > 0 ? `<span class="rail-badge">${pendReqs > 99 ? '99+' : pendReqs}</span>` : ''}
+            </button>`;
+          })() : ''}
         </div>
         <div class="rail-bottom">
           <button type="button" class="rail-btn" data-open-modal="palette" title="Quick jump (Ctrl+K)" aria-label="Quick jump">
@@ -7094,6 +7246,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     const activeCodes = st.inviteCodes.filter((c) => c.active).length;
     const unclaimed = st.inviteCodes.filter((c) => c.active && !c.claimedByUserId).length;
     const membersCount = st.users.length;
+    const codeReqs = Array.isArray(ui.adminCodeRequests) ? ui.adminCodeRequests : [];
+    const pendingReqsCount = codeReqs.filter((r) => r && r.status === 'pending').length;
 
     return `
       <main class="wide-page">
@@ -7112,6 +7266,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
             <div class="stat-tile"><div class="stat-num">${activeCodes}</div><div class="stat-label">Active keys</div></div>
             <div class="stat-tile"><div class="stat-num">${unclaimed}</div><div class="stat-label">Ready to give out</div></div>
             <div class="stat-tile"><div class="stat-num">${membersCount}</div><div class="stat-label">Members inside</div></div>
+            <div class="stat-tile"><div class="stat-num">${pendingReqsCount}</div><div class="stat-label">Pending code requests</div></div>
           </div>
 
           <div class="panel-card">
@@ -7139,6 +7294,49 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
               </div>
               <button type="submit" class="btn btn-primary" style="height:41px;">${ICON.key} Mint key</button>
             </form>
+          </div>
+
+          <div class="panel-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px;">
+              <div>
+                <div class="section-kicker" style="margin:0;">Requests of users for getting codes (${codeReqs.length})${pendingReqsCount > 0 ? ` · ${pendingReqsCount} new` : ''}</div>
+                <div style="font-size:12px;color:var(--ink-muted);margin-top:3px;">Only visible to the Keeper — full subscription requests with email ID and WhatsApp number.</div>
+              </div>
+              <button type="button" class="btn btn-soft btn-xs" id="refresh-code-reqs-btn" ${ui.adminCodeReqsLoading ? 'disabled' : ''}>${ui.adminCodeReqsLoading ? 'Loading…' : 'Refresh'}</button>
+            </div>
+            ${ui.adminCodeReqsError ? `<div class="porch-error" style="margin:0 0 10px;">${esc(ui.adminCodeReqsError)}</div>` : ''}
+            <div class="codes-list">
+              ${codeReqs.map((r) => {
+                const digits = String(r.whatsapp || '').replace(/\D/g, '');
+                const badgeCls = r.status === 'approved' ? 'badge-sage' : (r.status === 'contacted' ? 'badge-amber' : 'badge-neutral');
+                const badgeLabel = r.status === 'approved' ? 'Approved' : (r.status === 'contacted' ? 'Contacted' : 'Pending');
+                const when = r.createdAt ? new Date(r.createdAt).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+                return `
+                  <div class="code-row" style="align-items:flex-start;">
+                    <div style="min-width:0;">
+                      <div class="code-info-title" style="gap:6px;flex-wrap:wrap;">
+                        <span class="badge ${badgeCls}">${badgeLabel}</span>
+                        ${r.handle ? `<span class="mono" style="font-size:11.5px;color:var(--ink-soft);">@${esc(r.handle)}</span>` : ''}
+                        ${r.name ? `<span style="font-size:12px;color:var(--ink-soft);">${esc(r.name)}</span>` : ''}
+                      </div>
+                      <div class="code-info-sub" style="margin-top:5px;display:flex;flex-direction:column;gap:3px;">
+                        <div><strong>Email:</strong> <span class="mono">${esc(r.email)}</span></div>
+                        <div><strong>WhatsApp:</strong> <span class="mono">${esc(r.whatsapp)}</span></div>
+                        ${when ? `<div style="font-size:11px;color:var(--ink-muted);">Requested ${esc(when)}</div>` : ''}
+                      </div>
+                    </div>
+                    <div class="code-actions" style="flex-wrap:wrap;">
+                      <button type="button" class="btn btn-soft btn-xs" data-copy-str="${esc(r.email)}">${ICON.copy} Email</button>
+                      <button type="button" class="btn btn-soft btn-xs" data-copy-str="${esc(r.whatsapp)}">${ICON.copy} Number</button>
+                      ${digits.length >= 7 ? `<a class="btn btn-soft btn-xs" href="https://wa.me/${esc(digits)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">WhatsApp</a>` : ''}
+                      ${r.status !== 'contacted' ? `<button type="button" class="btn btn-soft btn-xs" data-req-status="contacted" data-req-id="${esc(r.id)}">Contacted</button>` : ''}
+                      ${r.status !== 'approved' ? `<button type="button" class="btn btn-primary btn-xs" data-req-status="approved" data-req-id="${esc(r.id)}">Approve</button>` : ''}
+                      <button type="button" class="btn btn-danger btn-xs" data-req-delete="${esc(r.id)}">${ICON.trash} Delete</button>
+                    </div>
+                  </div>
+                `;
+              }).join('') || `<div style="font-size:13.5px;color:var(--ink-muted);padding:12px;">${ui.adminCodeReqsLoading ? 'Loading requests…' : 'No subscription code requests yet.'}</div>`}
+            </div>
           </div>
 
           <div class="panel-card">
@@ -7502,6 +7700,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
             : (me.handle ? `<button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-copy-str="@${esc(me.handle)}">${ICON.copy} Copy my username</button>` : '')}
           <button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-open-modal="edit-profile">${ICON.edit} Edit name, mood & stamp</button>
           <button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" id="quick-toggle-notif">${ICON.bellOff} Notifications: ${ui.prefs.desktopNotif && typeof Notification !== 'undefined' && Notification.permission === 'granted' ? 'On' : 'Off'}</button>
+          ${me.role !== 'admin' ? `<button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-open-modal="request-code">${ICON.key} Request full access code</button>` : ''}
           ${me.role === 'admin' ? `<button type="button" class="btn btn-soft btn-sm" style="justify-content:flex-start;" data-nav="keys">${ICON.key} Open Keeper Studio</button>` : ''}
           <button type="button" class="btn btn-danger btn-sm" style="justify-content:flex-start;margin-top:4px;" id="sign-out-btn">${ICON.logout} Step out (sign out)</button>
         </div>
@@ -7654,12 +7853,17 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       ui.view = btn.dataset.nav;
       ui.popover = null;
       render();
+      if (btn.dataset.nav === 'keys' && currentUser()?.role === 'admin') loadAdminCodeRequests();
     }));
     document.getElementById('sign-out-btn')?.addEventListener('click', () => {
       Store.logoutKeeper();
       ui.session = null;
       ui.popover = null;
       ui.activeConvId = null;
+      ui.adminCodeRequests = [];
+      ui.adminCodeReqsLoaded = false;
+      ui.adminCodeReqsError = '';
+      ui.adminCodeReqsLoading = false;
       ui.peopleSearch = '';
       ui.peopleSearchResult = null;
       ui.peopleSearchMatches = [];
@@ -7823,6 +8027,80 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
         showToast(`Opened "${title}"`);
         render();
       });
+      return;
+    }
+
+    if (type === 'request-code' && me) {
+      let submittedMsg = '';
+      let formErr = '';
+      const renderReqModal = () => {
+        layer.innerHTML = `
+          <div class="modal-backdrop" id="modal-backdrop">
+            <form class="modal-card" id="modal-code-req-form">
+              <div class="modal-head">
+                <h3 class="modal-title">Request full subscription code</h3>
+                <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Close">${ICON.close}</button>
+              </div>
+              <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+                ${submittedMsg ? `
+                  <div style="padding:14px;border-radius:12px;background:var(--sage-soft);border:1px solid var(--sage);color:var(--ink);font-size:13.5px;line-height:1.5;">
+                    <div style="font-weight:600;color:var(--sage);margin-bottom:4px;">✓ Request accepted!</div>
+                    <div>${esc(submittedMsg)}</div>
+                  </div>
+                ` : `
+                  <p style="font-size:13.5px;color:var(--ink-soft);margin:0;line-height:1.55;">
+                    Enter your <strong>email ID</strong> and <strong>WhatsApp number</strong>. Your request will go straight to the Keeper, and the Admin will contact you soon.
+                  </p>
+                  <div class="field">
+                    <label class="field-label" for="mreq-email">Email ID</label>
+                    <input id="mreq-email" class="input" type="email" autocomplete="email" placeholder="you@gmail.com" value="${esc(ui.reqEmailInput)}" required />
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="mreq-wa">WhatsApp number</label>
+                    <input id="mreq-wa" class="input mono" type="tel" autocomplete="tel" placeholder="+91 9876543210" value="${esc(ui.reqWaInput)}" required />
+                  </div>
+                  ${formErr ? `<div class="porch-error" style="margin:0;">${esc(formErr)}</div>` : ''}
+                `}
+              </div>
+              <div class="modal-foot">
+                <button type="button" class="btn btn-soft" id="modal-cancel-btn">${submittedMsg ? 'Done' : 'Cancel'}</button>
+                ${submittedMsg ? '' : `<button type="submit" class="btn btn-primary" id="mreq-submit-btn">${ICON.key} Submit request</button>`}
+              </div>
+            </form>
+          </div>
+        `;
+        document.getElementById('modal-backdrop')?.addEventListener('click', (e) => { if (e.target.id === 'modal-backdrop') closeModal(); });
+        document.getElementById('modal-close-btn')?.addEventListener('click', closeModal);
+        document.getElementById('modal-cancel-btn')?.addEventListener('click', closeModal);
+        document.getElementById('mreq-email')?.addEventListener('input', (e) => { ui.reqEmailInput = e.target.value; });
+        document.getElementById('mreq-wa')?.addEventListener('input', (e) => { ui.reqWaInput = e.target.value; });
+        document.getElementById('modal-code-req-form')?.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const email = (document.getElementById('mreq-email')?.value || '').trim();
+          const whatsapp = (document.getElementById('mreq-wa')?.value || '').trim();
+          ui.reqEmailInput = email;
+          ui.reqWaInput = whatsapp;
+          const btn = document.getElementById('mreq-submit-btn');
+          if (btn) { btn.disabled = true; btn.textContent = 'Submitting…'; }
+          const res = await Store.submitCodeRequest({
+            email,
+            whatsapp,
+            userId: me.id,
+            handle: me.handle || '',
+            name: me.name || '',
+          });
+          if (!res.ok) {
+            formErr = res.error || 'Could not submit request.';
+            renderReqModal();
+            return;
+          }
+          formErr = '';
+          submittedMsg = res.message || 'Your request has been accepted! Admin will contact you soon.';
+          showToast('Request accepted — Admin will contact you soon');
+          renderReqModal();
+        });
+      };
+      renderReqModal();
       return;
     }
 
@@ -8104,6 +8382,44 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       render();
       if (ui.togglePermanentOpen) smoothReveal('#toggle-perm-panel');
     });
+    document.getElementById('req-email-input')?.addEventListener('input', (e) => {
+      ui.reqEmailInput = e.target.value;
+    });
+    document.getElementById('req-wa-input')?.addEventListener('input', (e) => {
+      ui.reqWaInput = e.target.value;
+    });
+    document.getElementById('code-req-another')?.addEventListener('click', () => {
+      ui.reqSuccessMsg = '';
+      ui.reqError = '';
+      ui.reqEmailInput = '';
+      ui.reqWaInput = '';
+      render();
+    });
+    document.getElementById('code-req-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (ui.reqSubmitting) return;
+      const email = (document.getElementById('req-email-input')?.value || '').trim();
+      const whatsapp = (document.getElementById('req-wa-input')?.value || '').trim();
+      ui.reqEmailInput = email;
+      ui.reqWaInput = whatsapp;
+      ui.reqSubmitting = true;
+      ui.reqError = '';
+      render();
+      const res = await Store.submitCodeRequest({ email, whatsapp });
+      ui.reqSubmitting = false;
+      if (!res.ok) {
+        ui.reqError = res.error || 'Could not submit request. Please check your details.';
+        render();
+        return;
+      }
+      ui.reqError = '';
+      ui.reqEmailInput = '';
+      ui.reqWaInput = '';
+      ui.reqSuccessMsg = res.message || 'Your request has been accepted! Admin will contact you soon.';
+      showToast('Request accepted — Admin will contact you soon');
+      render();
+      smoothReveal('#code-req-success');
+    });
     const copyDemo = () => {
       const k = Store.DEMO_KEY || 'DEMO-7DAYS';
       copyText(k, `Copied ${k}`);
@@ -8220,6 +8536,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       ui.view = 'keys';
       showToast(`Welcome back, ${res.user.name}`);
       render();
+      loadAdminCodeRequests(false);
     });
 
     const codeInp = document.getElementById('code-input');
@@ -8429,6 +8746,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
         ui.view = btn.dataset.nav;
         ui.mobileChatOpen = false;
         render();
+        if (btn.dataset.nav === 'keys' && me.role === 'admin') loadAdminCodeRequests();
       });
     });
 
@@ -9007,6 +9325,28 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     });
 
     // Keeper Studio events
+    document.getElementById('refresh-code-reqs-btn')?.addEventListener('click', () => loadAdminCodeRequests(false));
+    document.querySelectorAll('[data-req-status]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.reqId;
+        const status = btn.dataset.reqStatus;
+        const res = await Store.updateAdminCodeRequest(id, { action: 'status', status });
+        if (!res.ok) { showToast(res.error || 'Could not update request'); return; }
+        ui.adminCodeRequests = res.requests || [];
+        showToast(`Marked request as ${status}`);
+        render();
+      });
+    });
+    document.querySelectorAll('[data-req-delete]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.reqDelete;
+        const res = await Store.updateAdminCodeRequest(id, { action: 'delete' });
+        if (!res.ok) { showToast(res.error || 'Could not delete request'); return; }
+        ui.adminCodeRequests = res.requests || [];
+        showToast('Removed code request');
+        render();
+      });
+    });
     document.getElementById('mint-prefix')?.addEventListener('input', (e) => { ui.mintPrefix = e.target.value.toUpperCase(); });
     document.getElementById('mint-count')?.addEventListener('change', (e) => { ui.mintCount = Number(e.target.value); });
     document.getElementById('mint-role')?.addEventListener('change', (e) => { ui.mintRole = e.target.value; });
@@ -9225,6 +9565,26 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     } catch {}
   }
 
+  async function loadAdminCodeRequests(silent = false) {
+    const me = currentUser();
+    if (!me || me.role !== 'admin') return;
+    if (!silent) {
+      ui.adminCodeReqsLoading = true;
+      ui.adminCodeReqsError = '';
+      if (ui.view === 'keys') render();
+    }
+    const res = await Store.fetchAdminCodeRequests();
+    ui.adminCodeReqsLoading = false;
+    ui.adminCodeReqsLoaded = true;
+    if (res.ok) {
+      ui.adminCodeRequests = Array.isArray(res.requests) ? res.requests : [];
+      ui.adminCodeReqsError = '';
+    } else if (!silent) {
+      ui.adminCodeReqsError = res.error || 'Could not load requests.';
+    }
+    if (currentUser()?.role === 'admin') render();
+  }
+
   // ---------- Boot ----------
   async function boot() {
     bindDynamicViewport();
@@ -9268,18 +9628,22 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       }
     });
 
-    // Gentle presence heartbeat every 40s
+    // Gentle presence heartbeat every 40s (+ silent Keeper request check)
     setInterval(() => {
       const me = currentUser();
-      if (me) Store.touchPresence(me.id);
+      if (me) {
+        Store.touchPresence(me.id);
+        if (me.role === 'admin') loadAdminCodeRequests(true);
+      }
     }, 40000);
 
+    if (currentUser()?.role === 'admin') loadAdminCodeRequests(true);
     render();
   }
 
   boot();
 })();
 
-  </script>
+</script>
 </body>
 </html>
