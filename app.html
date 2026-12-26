@@ -6708,9 +6708,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
         ` : ''}
       </div>
 
-      <div class="porch-note" style="justify-content:space-between;flex-wrap:wrap;">
-        <span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:12px;height:12px;display:inline-flex;color:var(--sage);">${ICON.lock}</span> AES-256 encrypted notes</span>
+      <div class="porch-note" style="justify-content:space-between;flex-wrap:wrap;gap:6px;">
+        <span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:12px;height:12px;display:inline-flex;color:var(--sage);">${ICON.lock}</span> AES-256 encrypted · Never shared</span>
         <button type="button" class="btn btn-ghost btn-sm" id="switch-to-keeper" style="padding:4px 10px;font-size:12px;">${ICON.key} Keeper login</button>
+      </div>
+      <div style="margin-top:8px;font-size:11px;line-height:1.5;color:var(--ink-muted);text-align:center;">
+        Private digital messaging across web &amp; app — no phone number or personal email required, and nothing is ever disclosed to third parties.
       </div>
     `;
 
@@ -6728,15 +6731,15 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
                 <span class="brand-seal">${ICON.mail}</span>
                 <span class="brand-word">${esc(spaceName)}</span>
               </div>
-              <h1 class="porch-headline">Slow, warm letters for your smallest circle.</h1>
-              <p class="porch-sub">${esc(tagline)}</p>
+              <h1 class="porch-headline">Some feelings deserve more than a message.</h1>
+              <p class="porch-sub">A serene, private digital messaging sanctuary — on web and app — crafted for discreet conversations without requiring your phone number or personal email. Nothing is ever shared or exposed to anyone.</p>
             </div>
             ${Stamps.PORCH_ILLUSTRATION}
             <div class="porch-promises">
-              <span class="porch-pill">Code-only entry</span>
-              <span class="porch-pill">Cassette voice notes</span>
-              <span class="porch-pill">Soft ambience</span>
-              <span class="porch-pill">3 cozy themes</span>
+              <span class="porch-pill">No phone or email login</span>
+              <span class="porch-pill">Never shared with anyone</span>
+              <span class="porch-pill">Encrypted private notes</span>
+              <span class="porch-pill">Cassette voice memos</span>
             </div>
           </div>
 
