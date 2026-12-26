@@ -1224,8 +1224,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .desk-scroll {
   flex: 1;
   overflow-y: auto;
+  overflow-anchor: none;
+  overscroll-behavior-y: contain;
   padding: calc(34px * var(--space-scale)) 28px 30px;
-  scroll-behavior: smooth;
 }
 .desk-scroll.drag-over {
   background: var(--accent-soft);
@@ -6024,6 +6025,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   let audioObj = null;
   let voiceInterval = null;
   let lastSeenMessageCount = 0;
+  let lastRenderedConvId = null;
+  let lastRenderedMsgId = null;
+  let pinnedToBottom = true;
+  let forceScrollBottomOnce = false;
+  let typingExpiryTimer = null;
 
   // ---------- Helpers ----------
   function applyPrefs() {
@@ -6251,6 +6257,74 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     return Object.entries(bucket)
       .filter(([uid, exp]) => uid !== meId && exp > now)
       .map(([uid]) => getUser(uid)?.name || 'Someone');
+  }
+
+  function buildThreadSubtitleHtml(conv, meta, me, typing) {
+    if (typing.length) {
+      return `<span style="color:var(--sage);font-style:italic;">${esc(typing.join(', '))} writing a note…</span>`;
+    }
+    if (meta.isGroup) {
+      return isHiddenMembersRoom(conv) && me.role !== 'admin'
+        ? `Private room · Members visible only to Keeper`
+        : `${conv.memberIds.length} members · ${esc(conv.description || 'Shared quiet room')}`;
+    }
+    if (meta.peer) {
+      const online = isOnline(meta.peer.id);
+      return online
+        ? `<span class="dot"></span><span>Here now · ${esc(meta.peer.mood || 'at the desk')}</span>`
+        : `<span>Last seen ${formatLastSeen(meta.peer.lastSeen)} · ${esc(meta.peer.mood || '')}</span>`;
+    }
+    return '';
+  }
+
+  function updateTypingIndicatorsOnly(me) {
+    if (!me || ui.view !== 'chats') return;
+    const convs = Store.getState()?.conversations || [];
+    for (const c of convs) {
+      const previewEl = document.querySelector(`[data-open-conv="${c.id}"] .conv-preview`);
+      if (!previewEl) continue;
+      const tNames = getTypingNames(c.id, me.id);
+      if (tNames.length) {
+        previewEl.innerHTML = `<span class="conv-typing">${esc(tNames[0])} is writing…</span>`;
+      } else {
+        const cMsgs = getConvMessages(c.id);
+        previewEl.textContent = previewSnippet(cMsgs[cMsgs.length - 1]);
+      }
+    }
+
+    const activeConv = convs.find((c) => c.id === ui.activeConvId);
+    if (!activeConv) return;
+    const meta = convMeta(activeConv, me.id);
+    const typing = getTypingNames(activeConv.id, me.id);
+    const subEl = document.querySelector('.thread-subtitle');
+    if (subEl) subEl.innerHTML = buildThreadSubtitleHtml(activeConv, meta, me, typing);
+
+    const streamInner = document.querySelector('#desk-scroll .stream-inner');
+    const scrollEl = document.getElementById('desk-scroll');
+    if (streamInner && scrollEl) {
+      const nearBottom = (scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight) < 100;
+      const existingRow = streamInner.querySelector('.typing-row[data-typing-live="1"]');
+      if (typing.length) {
+        const html = `<span class="typing-dots"><span></span><span></span><span></span></span><span>${esc(typing[0])} is writing…</span>`;
+        if (existingRow) {
+          existingRow.innerHTML = html;
+        } else {
+          const row = document.createElement('div');
+          row.className = 'typing-row';
+          row.setAttribute('data-typing-live', '1');
+          row.innerHTML = html;
+          streamInner.appendChild(row);
+        }
+        if (nearBottom && pinnedToBottom) {
+          scrollEl.scrollTop = scrollEl.scrollHeight;
+        }
+      } else if (existingRow) {
+        existingRow.remove();
+        if (nearBottom && pinnedToBottom) {
+          scrollEl.scrollTop = scrollEl.scrollHeight;
+        }
+      }
+    }
   }
 
   function showToast(text) {
@@ -7094,19 +7168,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     const visibleMsgs = q ? msgs.filter((m) => msgText(m).toLowerCase().includes(q) || (m.attachment?.name || '').toLowerCase().includes(q)) : msgs;
 
     const typing = getTypingNames(conv.id, me.id);
-    let subtitleHtml = '';
-    if (typing.length) {
-      subtitleHtml = `<span style="color:var(--sage);font-style:italic;">${esc(typing.join(', '))} writing a note…</span>`;
-    } else if (meta.isGroup) {
-      subtitleHtml = isHiddenMembersRoom(conv) && me.role !== 'admin'
-        ? `Private room · Members visible only to Keeper`
-        : `${conv.memberIds.length} members · ${esc(conv.description || 'Shared quiet room')}`;
-    } else if (meta.peer) {
-      const online = isOnline(meta.peer.id);
-      subtitleHtml = online
-        ? `<span class="dot"></span><span>Here now · ${esc(meta.peer.mood || 'at the desk')}</span>`
-        : `<span>Last seen ${formatLastSeen(meta.peer.lastSeen)} · ${esc(meta.peer.mood || '')}</span>`;
-    }
+    const subtitleHtml = buildThreadSubtitleHtml(conv, meta, me, typing);
 
     const isPinnedConv = (conv.pinnedBy || []).includes(me.id);
     const isMuted = (conv.mutedBy || []).includes(me.id);
@@ -7167,7 +7229,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
           <div class="stream-inner ${ui.prefs.letterMode ? 'is-letter-mode' : ''}">
             ${streamHtml || `<div class="sys-note">${q ? 'No matching notes found.' : 'Begin with a gentle hello or a postcard.'}</div>`}
             ${typing.length ? `
-              <div class="typing-row">
+              <div class="typing-row" data-typing-live="1">
                 <span class="typing-dots"><span></span><span></span><span></span></span>
                 <span>${esc(typing[0])} is writing…</span>
               </div>
@@ -7900,14 +7962,24 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     else if (ui.inspectorOpen && ui.activeConvId) shellClasses.push('has-inspector');
     if (ui.mobileChatOpen && ui.view === 'chats') shellClasses.push('mobile-chat-open');
 
-    // Keep textarea scroll & caret nicely if user is typing
+    // Keep textarea scroll & caret nicely if user is typing (zero jump/shake!)
     const activeEl = document.activeElement;
     const preserveComposerFocus = activeEl && activeEl.id === 'composer-input';
+    const prevComposerSelStart = preserveComposerFocus ? activeEl.selectionStart : null;
+    const prevComposerSelEnd = preserveComposerFocus ? activeEl.selectionEnd : null;
+    const prevComposerScrollTop = preserveComposerFocus ? activeEl.scrollTop : 0;
     const preserveSearchFocus = activeEl && activeEl.id === 'drawer-search';
     const preserveThreadSearch = activeEl && activeEl.id === 'thread-search-input';
     const preservePeopleSearch = activeEl && activeEl.id === 'friend-code-input';
+
     const deskScroll = document.getElementById('desk-scroll');
-    const wasNearBottom = !deskScroll || (deskScroll.scrollHeight - deskScroll.scrollTop - deskScroll.clientHeight < 120);
+    const convChanged = ui.activeConvId !== lastRenderedConvId;
+    const activeMsgsNow = ui.activeConvId ? getConvMessages(ui.activeConvId) : [];
+    const latestMsgIdNow = activeMsgsNow.length ? activeMsgsNow[activeMsgsNow.length - 1].id : null;
+    const hasNewActiveMsg = !convChanged && latestMsgIdNow !== null && latestMsgIdNow !== lastRenderedMsgId;
+    const wasNearBottom = !deskScroll || convChanged || (deskScroll.scrollHeight - deskScroll.scrollTop - deskScroll.clientHeight < 80);
+    const shouldStickBottom = forceScrollBottomOnce || convChanged || hasNewActiveMsg || (wasNearBottom && pinnedToBottom);
+
     const prevDeskTop = deskScroll ? deskScroll.scrollTop : 0;
     const prevConvTop = document.querySelector('.conv-list')?.scrollTop || 0;
     const prevWideTop = document.querySelector('.wide-page')?.scrollTop || 0;
@@ -7934,14 +8006,19 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     if (newWidePage && prevWideTop > 0) newWidePage.scrollTop = prevWideTop;
     const newInspector = document.querySelector('.inspector');
     if (newInspector && prevInspectorTop > 0) newInspector.scrollTop = prevInspectorTop;
-    if (!wasNearBottom && prevDeskTop > 0) {
-      const ds = document.getElementById('desk-scroll');
-      if (ds) ds.scrollTop = prevDeskTop;
-    }
 
     if (preserveComposerFocus) {
       const el = document.getElementById('composer-input');
-      if (el) { el.focus({ preventScroll: true }); el.setSelectionRange(el.value.length, el.value.length); autoSizeComposer(el); }
+      if (el) {
+        autoSizeComposer(el, false);
+        el.focus({ preventScroll: true });
+        try {
+          const s = typeof prevComposerSelStart === 'number' ? Math.min(prevComposerSelStart, el.value.length) : el.value.length;
+          const e = typeof prevComposerSelEnd === 'number' ? Math.min(prevComposerSelEnd, el.value.length) : el.value.length;
+          el.setSelectionRange(s, e);
+        } catch {}
+        el.scrollTop = prevComposerScrollTop;
+      }
     } else if (preserveSearchFocus) {
       const el = document.getElementById('drawer-search');
       if (el) { el.focus({ preventScroll: true }); el.setSelectionRange(el.value.length, el.value.length); }
@@ -7954,14 +8031,36 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     }
 
     const newScroll = document.getElementById('desk-scroll');
-    if (newScroll && wasNearBottom) {
-      newScroll.scrollTop = newScroll.scrollHeight;
+    if (newScroll) {
+      if (shouldStickBottom) {
+        newScroll.scrollTop = newScroll.scrollHeight;
+        pinnedToBottom = true;
+      } else {
+        newScroll.scrollTop = prevDeskTop;
+        pinnedToBottom = false;
+      }
     }
+    lastRenderedConvId = ui.activeConvId;
+    lastRenderedMsgId = latestMsgIdNow;
+    forceScrollBottomOnce = false;
   }
 
-  function autoSizeComposer(el) {
-    el.style.height = 'auto';
-    el.style.height = Math.min(150, el.scrollHeight) + 'px';
+  function autoSizeComposer(el, keepScrollBottom = true) {
+    if (!el) return;
+    const prevH = parseFloat(el.style.height) || el.offsetHeight || 36;
+    const targetH = !el.value ? 36 : (() => {
+      el.style.height = '36px';
+      return Math.min(150, Math.max(36, el.scrollHeight));
+    })();
+    if (Math.abs(targetH - prevH) >= 1 || !el.style.height) {
+      el.style.height = targetH + 'px';
+      if (keepScrollBottom && pinnedToBottom) {
+        const sc = document.getElementById('desk-scroll');
+        if (sc) sc.scrollTop = sc.scrollHeight;
+      }
+    } else {
+      el.style.height = prevH + 'px';
+    }
   }
 
   // ---------- Popover Layer ----------
@@ -9615,7 +9714,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
         if (jumpRaf) return;
         jumpRaf = requestAnimationFrame(() => {
           jumpRaf = 0;
-          const next = (scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight) > 180;
+          const dist = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+          pinnedToBottom = dist < 80;
+          const next = dist > 180;
           if (next !== jumpVisible) {
             jumpVisible = next;
             jumpBtn.classList.toggle('is-visible', next);
@@ -9625,6 +9726,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       scrollEl.addEventListener('scroll', updateJumpBtn, { passive: true });
       updateJumpBtn();
       jumpBtn.addEventListener('click', () => {
+        pinnedToBottom = true;
         scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
       });
     }
@@ -10093,22 +10195,26 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       return;
     }
 
+    const replyIdSnapshot = ui.replyToId;
+
+    forceScrollBottomOnce = true;
+    pinnedToBottom = true;
+    ui.replyToId = null;
+    ui.composerDraft = '';
+    const nextComp = document.getElementById('composer-input');
+    if (nextComp) {
+      nextComp.value = '';
+      autoSizeComposer(nextComp, true);
+      if (document.activeElement !== nextComp) nextComp.focus({ preventScroll: true });
+    }
+    Ambient.playChime('send');
     Store.sendMessage({
       conversationId: ui.activeConvId,
       senderId: me.id,
       type: 'text',
       text,
-      replyToId: ui.replyToId,
+      replyToId: replyIdSnapshot,
     });
-    ui.replyToId = null;
-    ui.composerDraft = '';
-    Ambient.playChime('send');
-    render();
-    setTimeout(() => {
-      const sc = document.getElementById('desk-scroll');
-      if (sc) sc.scrollTop = sc.scrollHeight;
-      document.getElementById('composer-input')?.focus();
-    }, 10);
   }
 
   // ---------- Keyboard Shortcuts ----------
@@ -10132,9 +10238,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       vpRaf = requestAnimationFrame(() => {
         vpRaf = 0;
         const h = Math.round(window.visualViewport ? window.visualViewport.height : window.innerHeight);
-        if (h > 0 && h !== lastH) {
+        if (h > 0 && Math.abs(h - lastH) >= 2) {
           lastH = h;
           document.documentElement.style.setProperty('--app-h', `${h}px`);
+          if (pinnedToBottom) {
+            const sc = document.getElementById('desk-scroll');
+            if (sc) sc.scrollTop = sc.scrollHeight;
+          }
         }
       });
     };
@@ -10142,7 +10252,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     window.addEventListener('resize', syncHeight, { passive: true });
     if (window.visualViewport) {
       window.visualViewport.addEventListener('resize', syncHeight, { passive: true });
-      window.visualViewport.addEventListener('scroll', syncHeight, { passive: true });
     }
   }
 
@@ -10269,7 +10378,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     } else if (!silent) {
       ui.adminIncomeError = res.error || 'Could not load income data.';
     }
-    if (currentUser()?.role === 'admin') render();
+    if (currentUser()?.role === 'admin' && (!silent || ui.view === 'keys')) render();
   }
 
   async function loadAdminCodeRequests(silent = false) {
@@ -10289,7 +10398,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
     } else if (!silent) {
       ui.adminCodeReqsError = res.error || 'Could not load requests.';
     }
-    if (currentUser()?.role === 'admin') render();
+    if (currentUser()?.role === 'admin' && (!silent || ui.view === 'keys')) render();
   }
 
   // ---------- Boot ----------
@@ -10328,8 +10437,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
       if (sig.type === 'typing' && sig.conversationId && sig.userId) {
         ui.typingMap[sig.conversationId] = ui.typingMap[sig.conversationId] || {};
         ui.typingMap[sig.conversationId][sig.userId] = Date.now() + 3400;
-        render();
-        setTimeout(() => render(), 3600);
+        // Targeted DOM-only update — NEVER wipe DOM / textarea / scroll during typing!
+        updateTypingIndicatorsOnly(currentUser());
+        if (typingExpiryTimer) clearTimeout(typingExpiryTimer);
+        typingExpiryTimer = setTimeout(() => {
+          typingExpiryTimer = null;
+          updateTypingIndicatorsOnly(currentUser());
+        }, 3550);
       } else if (sig.type === 'presence' && sig.userId) {
         ui.onlineMap[sig.userId] = sig.lastSeen || Date.now();
       }
@@ -10357,6 +10471,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   boot();
 })();
 
-</script>
+  </script>
 </body>
 </html>
